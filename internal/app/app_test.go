@@ -17,6 +17,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,10 @@ type testEnv struct {
 }
 
 func newTestEnv(t *testing.T) *testEnv {
+	return newTestEnvWith(t, nil)
+}
+
+func newTestEnvWith(t *testing.T, customize func(*config.Config)) *testEnv {
 	t.Helper()
 	cfg := config.Config{
 		AppName:              "FollowUP-Test",
@@ -57,6 +62,9 @@ func newTestEnv(t *testing.T) *testEnv {
 		GithubWebhookSecret:  "gh-secret-123",
 		RateLimitLoginPerMin: 1000,
 		RateLimitAPIPerMin:   5000,
+	}
+	if customize != nil {
+		customize(&cfg)
 	}
 	db, err := dbx.Open(cfg)
 	if err != nil {
@@ -678,8 +686,8 @@ func TestAvatarsChatCelebrationsTrialsMonitoringAdminSearchGithubReminders(t *te
 	}
 	var srch map[string]any
 	_ = json.Unmarshal(srchResp.Data, &srch)
-	if people, _ := srch["people"].([]any); len(people) == 0 {
-		t.Fatalf("expected search for 'Ali' to match seeded employee")
+	if hits, _ := srch["hits"].([]any); len(hits) == 0 {
+		t.Fatalf("expected search for 'Ali' to match seeded employee, got %v", srch)
 	}
 
 	// 6. GitHub settings + HMAC webhook for merged PR mentioning task code
@@ -737,10 +745,11 @@ func TestAvatarsChatCelebrationsTrialsMonitoringAdminSearchGithubReminders(t *te
 	if code != 200 {
 		t.Fatalf("GET task github items failed: %d", code)
 	}
-	var gi []map[string]any
-	_ = json.Unmarshal(giResp.Data, &gi)
-	if len(gi) != 1 || gi[0]["state"] != "merged" {
-		t.Fatalf("expected 1 merged github PR linked to %s, got %v", tcode, gi)
+	var giRespObj map[string]any
+	_ = json.Unmarshal(giResp.Data, &giRespObj)
+	giItems, _ := giRespObj["items"].([]any)
+	if en, _ := giRespObj["enabled"].(bool); !en || len(giItems) != 1 || giItems[0].(map[string]any)["state"] != "merged" {
+		t.Fatalf("expected enabled=true with 1 merged github PR linked to %s, got %v", tcode, giRespObj)
 	}
 
 	// 7. Daily reminders on non-leap 2026-02-28 triggers birthday_today for 1996-02-29 + task_due_soon/overdue, and dedups on 2nd run
@@ -808,8 +817,8 @@ func TestAvatarsChatCelebrationsTrialsMonitoringAdminSearchGithubReminders(t *te
 	// Ratings: CEO rates team & updates within 24h
 	code, rtResp, raw := e.req("POST", fmt.Sprintf("/api/v1/teams/%d/ratings", teamID), ceoTok, map[string]any{
 		"score":       5,
-		"reason_type": "speed",
-		"reason":      "Great migration speed",
+		"reason_type": "deadlines",
+		"reason":      "Great deadline delivery",
 	})
 	if code != 201 {
 		t.Fatalf("create team rating failed (%d): %s", code, string(raw))
@@ -1126,7 +1135,9 @@ func TestWebSocketLiveEventsAndAuthCloseCodes(t *testing.T) {
 	}
 	var advData map[string]any
 	_ = json.Unmarshal(advGet.Data, &advData)
-	code, _, raw = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": advData["rules"]})
+	advRules := advData["rules"].(map[string]any)
+	advRules["banner"] = map[string]any{"tone": "info", "text": "WS Live", "text_en": "WS Live", "roles": []string{"employee"}}
+	code, _, raw = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": advRules})
 	if code != 200 {
 		t.Fatalf("save advanced failed (%d): %s", code, string(raw))
 	}
@@ -1146,5 +1157,889 @@ func TestWebSocketLiveEventsAndAuthCloseCodes(t *testing.T) {
 	var outClose *websocket.CloseError
 	if outErr == nil || !errors.As(outErr, &outClose) || outClose.Code != 4401 {
 		t.Fatalf("expected 4401 close on logout, got: %v", outErr)
+	}
+}
+
+func TestContractFixesParts1To3(t *testing.T) {
+	e := newTestEnv(t)
+
+	pw := "Password#1234"
+	bEmp, bOut, bRep := "1995-03-10", "1994-03-03", "1992-07-07"
+	ceoID := e.seedUser("CEO User", "ceo@example.com", "ceo", pw, nil, nil)
+	adminID := e.seedUser("Admin User", "admin@example.com", "admin", pw, nil, nil)
+	monID := e.seedUser("Monitor User", "mon@example.com", "monitor", pw, nil, nil)
+	pmID := e.seedUser("PM User", "pm@example.com", "pm", pw, nil, nil)
+	leadID := e.seedUser("Lead User", "lead@example.com", "lead", pw, nil, nil)
+	empID := e.seedUser("Emp One", "emp1@example.com", "employee", pw, nil, &bEmp)
+	outsiderID := e.seedUser("Outsider Two", "outsider@example.com", "employee", pw, nil, &bOut)
+	reporterID := e.seedUser("Reporter Three", "rep@example.com", "employee", pw, nil, &bRep)
+
+	ceoTok := e.login("ceo@example.com", pw)
+	adminTok := e.login("admin@example.com", pw)
+	monTok := e.login("mon@example.com", pw)
+	pmTok := e.login("pm@example.com", pw)
+	empTok := e.login("emp1@example.com", pw)
+	_ = e.login("outsider@example.com", pw)
+	repTok := e.login("rep@example.com", pw)
+
+	// 1. Admin numeric parsing + team_joined note + lead notification + birth_date translated sentence + custom_role -> "role"
+	code, tResp, raw := e.req("POST", "/api/v1/admin/teams", adminTok, map[string]any{
+		"name":    "Platform Team",
+		"name_en": "Platform",
+		"lead_id": leadID,
+	})
+	if code != 201 {
+		t.Fatalf("create team with lead_id failed (%d): %s", code, string(raw))
+	}
+	var teamObj map[string]any
+	_ = json.Unmarshal(tResp.Data, &teamObj)
+	teamID := int64(teamObj["id"].(float64))
+
+	code, _, raw = e.req("PUT", "/api/v1/admin/settings", adminTok, map[string]any{"due_soon_days": 5})
+	if code != 200 {
+		t.Fatalf("PUT /admin/settings due_soon_days failed (%d): %s", code, string(raw))
+	}
+
+	code, badBirth, _ := e.req("POST", "/api/v1/admin/users", adminTok, map[string]any{
+		"name": "Young", "email": "young@example.com", "role": "employee", "password": "Password#1234", "birth_date": "2020-01-01",
+	})
+	if code != 422 || badBirth.Message == "young" || badBirth.Message == "" {
+		t.Fatalf("expected translated birth_date error, got code=%d msg=%q", code, badBirth.Message)
+	}
+
+	code, badCustomRole, _ := e.req("POST", "/api/v1/admin/users", adminTok, map[string]any{
+		"name": "BadRole", "email": "badrole@example.com", "role": "employee", "custom_role": "nonexistent_key", "password": "Password#1234",
+	})
+	if code != 422 || fmt.Sprint(badCustomRole.Errors["role"]) == "" || badCustomRole.Errors["role"] == nil {
+		t.Fatalf("expected custom_role error on field 'role', got code=%d errs=%v", code, badCustomRole.Errors)
+	}
+
+	code, nuResp, raw := e.req("POST", "/api/v1/admin/users", adminTok, map[string]any{
+		"name": "Member Four", "email": "m4@example.com", "role": "employee", "team_id": teamID, "password": "Password#1234",
+	})
+	if code != 201 {
+		t.Fatalf("create user with team_id failed (%d): %s", code, string(raw))
+	}
+	var nuObj map[string]any
+	_ = json.Unmarshal(nuResp.Data, &nuObj)
+	m4ID := int64(nuObj["id"].(float64))
+
+	var leadJoinNote, m4JoinNote string
+	_ = e.db.QueryRow(`SELECT JSON_EXTRACT(data, '$.note') FROM notifications WHERE user_id = ? AND kind = 'team_joined' ORDER BY id DESC LIMIT 1`, leadID).Scan(&leadJoinNote)
+	_ = e.db.QueryRow(`SELECT JSON_EXTRACT(data, '$.note') FROM notifications WHERE user_id = ? AND kind = 'team_joined' ORDER BY id DESC LIMIT 1`, m4ID).Scan(&m4JoinNote)
+	if !strings.Contains(leadJoinNote, "Platform Team") || !strings.Contains(m4JoinNote, "Platform Team") {
+		t.Fatalf("expected team_joined note for lead (%q) and member (%q)", leadJoinNote, m4JoinNote)
+	}
+
+	// 2. Bilingual CSV import roles
+	code, csvResp, raw := e.req("POST", "/api/v1/admin/users/import", adminTok, map[string]any{
+		"dry_run": true,
+		"rows": []map[string]any{
+			{"name": "A1", "email": "a1@example.com", "role": "مدير القسم", "password": "Password#1234"},
+			{"name": "A2", "email": "a2@example.com", "role": "Department manager", "password": "Password#1234"},
+			{"name": "A3", "email": "a3@example.com", "role": "مسؤول المتابعة والتقييم", "password": "Password#1234"},
+			{"name": "A4", "email": "a4@example.com", "role": "قائد الفريق", "password": "Password#1234"},
+		},
+	})
+	if code != 200 {
+		t.Fatalf("bilingual csv import failed (%d): %s", code, string(raw))
+	}
+	var csvData map[string]any
+	_ = json.Unmarshal(csvResp.Data, &csvData)
+	if int(csvData["skipped"].(float64)) != 0 {
+		t.Fatalf("expected 0 skipped bilingual CSV rows, got %v", csvData)
+	}
+
+	// 3. Project + cross-project task assignee auto-join + editing task whose assignee left project + BAD_STATE 409
+	code, pResp, _ := e.req("POST", "/api/v1/projects", pmTok, map[string]any{
+		"name": "CoreApp", "name_en": "CoreApp En", "description": "desc",
+		"pm_id": pmID, "start": "2026-01-01", "end": "2026-12-31",
+		"member_ids": []int64{empID, reporterID},
+	})
+	var pObj map[string]any
+	_ = json.Unmarshal(pResp.Data, &pObj)
+	pid := int64(pObj["id"].(float64))
+
+	// Admin (and stopped account) cannot be assigned to a task, with the proper message (not "not a member")
+	code, admAssign, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/tasks", pid), pmTok, map[string]any{
+		"title": "Admin Task", "assignee_id": adminID,
+	})
+	if code != 422 || admAssign.Errors["assignee_id"] == nil || strings.Contains(admAssign.Message, "member") || strings.Contains(admAssign.Message, "أعضاء") {
+		t.Fatalf("expected 422 assignee_id with invalid assignee message (not member), got code=%d msg=%q errs=%v", code, admAssign.Message, admAssign.Errors)
+	}
+
+	// Non-member outsider auto-joins project when assigned a task
+	code, tk1Resp, raw := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/tasks", pid), pmTok, map[string]any{
+		"title": "Outsider Task", "assignee_id": outsiderID, "due": "2026-03-01",
+	})
+	if code != 201 {
+		t.Fatalf("create task for active outsider failed (%d): %s", code, string(raw))
+	}
+	var tk1 map[string]any
+	_ = json.Unmarshal(tk1Resp.Data, &tk1)
+	tk1ID := int64(tk1["id"].(float64))
+
+	var memCnt, projNotifCnt int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM project_members WHERE project_id = ? AND user_id = ?`, pid, outsiderID).Scan(&memCnt)
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user_id = ? AND kind = 'project_added' AND project_id = ?`, outsiderID, pid).Scan(&projNotifCnt)
+	if memCnt != 1 || projNotifCnt != 1 {
+		t.Fatalf("expected outsider auto-added to project_members (%d) and notified project_added (%d)", memCnt, projNotifCnt)
+	}
+
+	// Mark tk1 done, remove outsider from project, create tk2 assigned to outsider removed -> editing tk2 title without changing assignee_id works!
+	_, _ = e.db.Exec(`DELETE FROM project_members WHERE project_id = ? AND user_id = ?`, pid, outsiderID)
+	code, _, raw = e.req("PATCH", fmt.Sprintf("/api/v1/tasks/%d", tk1ID), pmTok, map[string]any{
+		"title":       "Outsider Task Updated",
+		"assignee_id": outsiderID,
+	})
+	if code != 200 {
+		t.Fatalf("expected editing task whose assignee left project to succeed when assignee_id unchanged, got %d: %s", code, string(raw))
+	}
+
+	// Dependency 409 uses BAD_STATE
+	code, tk2Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/tasks", pid), pmTok, map[string]any{
+		"title": "Dependent Task", "assignee_id": empID,
+	})
+	var tk2 map[string]any
+	_ = json.Unmarshal(tk2Resp.Data, &tk2)
+	tk2ID := int64(tk2["id"].(float64))
+	code, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/tasks/%d/dependencies", tk2ID), pmTok, map[string]any{
+		"depends_on": []int64{tk1ID},
+	})
+	if code != 200 {
+		t.Fatalf("set dependency failed: %d", code)
+	}
+	code, depErr, _ := e.req("POST", fmt.Sprintf("/api/v1/tasks/%d/status", tk2ID), empTok, map[string]any{
+		"status": "completed",
+	})
+	if code != 409 || depErr.Code != "BAD_STATE" {
+		t.Fatalf("expected 409 BAD_STATE on blocked dependency move, got code=%d errCode=%q", code, depErr.Code)
+	}
+
+	// 4. Reminders: birthday only to monitor/ceo with `due` (no `age`/`date`), task_overdue assignee-only deduped across days, bug_late dev+PM only
+	_, _ = e.db.Exec(`INSERT INTO bugs (code, project_id, title, description, severity, priority, reported_by, assignee_id, due, status, created_at, updated_at) VALUES (?, ?, ?, '', 'major', 'high', ?, ?, ?, 'open', '2026-02-01 00:00:00', '2026-02-01 00:00:00')`,
+		"BUG-99", pid, "Late Bug", reporterID, empID, "2026-02-15")
+
+	_, err := e.app.Reminders.Send(context.Background(), "2026-03-03")
+	if err != nil {
+		t.Fatalf("reminders 2026-03-03 failed: %v", err)
+	}
+	// Repeat on next day 2026-03-04: same overdue task & bug with same due date must NOT re-notify!
+	statsNext, err := e.app.Reminders.Send(context.Background(), "2026-03-04")
+	if err != nil {
+		t.Fatalf("reminders 2026-03-04 failed: %v", err)
+	}
+	if statsNext["task_overdue"] != 0 || statsNext["bug_late"] != 0 {
+		t.Fatalf("expected 0 duplicate task_overdue/bug_late across days for same due date, got %v", statsNext)
+	}
+
+	// Verify task_overdue went to assignee only (NOT pmID)
+	var pmTaskOverdue int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user_id = ? AND kind = 'task_overdue' AND task_id = ?`, pmID, tk1ID).Scan(&pmTaskOverdue)
+	if pmTaskOverdue != 0 {
+		t.Fatalf("expected PM NOT to receive task_overdue, got %d", pmTaskOverdue)
+	}
+
+	// Verify bug_late went to developer + PM, NOT reporterID
+	var repBugLate, empBugLate, pmBugLate int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user_id = ? AND kind = 'bug_late'`, reporterID).Scan(&repBugLate)
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user_id = ? AND kind = 'bug_late'`, empID).Scan(&empBugLate)
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user_id = ? AND kind = 'bug_late'`, pmID).Scan(&pmBugLate)
+	if repBugLate != 0 || empBugLate != 1 || pmBugLate != 1 {
+		t.Fatalf("bug_late recipients wrong: reporter=%d dev=%d pm=%d", repBugLate, empBugLate, pmBugLate)
+	}
+
+	// Verify birthday_today for outsider (1994-03-03) went ONLY to monitor + ceo, with due and WITHOUT age/date
+	var bOtherCnt int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE kind = 'birthday_today' AND user_id NOT IN (?, ?)`, ceoID, monID).Scan(&bOtherCnt)
+	if bOtherCnt != 0 {
+		t.Fatalf("expected birthday notifications ONLY for monitor & ceo, saw %d for others", bOtherCnt)
+	}
+	var bRaw string
+	_ = e.db.QueryRow(`SELECT data FROM notifications WHERE kind = 'birthday_today' AND user_id = ? LIMIT 1`, monID).Scan(&bRaw)
+	var bData map[string]any
+	_ = json.Unmarshal([]byte(bRaw), &bData)
+	if bData["due"] != "2026-03-03" || bData["age"] != nil || bData["date"] != nil {
+		t.Fatalf("unexpected birthday payload: %v", bData)
+	}
+
+	// 5. GitHub switch FEATURE_OFF + {enabled:false, repos:[], items:[]} + PR webhook note
+	code, advGet, _ := e.req("GET", "/api/v1/admin/advanced", ceoTok, nil)
+	if code != 200 {
+		t.Fatalf("get advanced failed: %d", code)
+	}
+	var advObj map[string]any
+	_ = json.Unmarshal(advGet.Data, &advObj)
+	rules := advObj["rules"].(map[string]any)
+
+	// Saving identical rules produces NO history log
+	_, hBeforeResp, _ := e.req("GET", "/api/v1/admin/advanced/history", ceoTok, nil)
+	var hBefore []map[string]any
+	_ = json.Unmarshal(hBeforeResp.Data, &hBefore)
+	code, _, raw = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+	if code != 200 {
+		t.Fatalf("save identical rules failed (%d): %s", code, string(raw))
+	}
+	_, hSameResp, _ := e.req("GET", "/api/v1/admin/advanced/history", ceoTok, nil)
+	var hSame []map[string]any
+	_ = json.Unmarshal(hSameResp.Data, &hSame)
+	if len(hSame) != len(hBefore) {
+		t.Fatalf("saving unchanged rules created spurious history entry: before=%d after=%d", len(hBefore), len(hSame))
+	}
+
+	// Turn github off + add banner, then remove banner (`nil`), and check history records banner removal!
+	feats := rules["features"].(map[string]any)
+	feats["github"] = false
+	rules["banner"] = map[string]any{"tone": "info", "text": "Notice", "roles": []string{"employee"}}
+	code, _, raw = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+	if code != 200 {
+		t.Fatalf("save banner+github=false failed (%d): %s", code, string(raw))
+	}
+	rules["banner"] = nil
+	code, _, raw = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+	if code != 200 {
+		t.Fatalf("remove banner failed (%d): %s", code, string(raw))
+	}
+	_, hRmResp, _ := e.req("GET", "/api/v1/admin/advanced/history", ceoTok, nil)
+	var hRm []map[string]any
+	_ = json.Unmarshal(hRmResp.Data, &hRm)
+	latestChanges := hRm[0]["changes"].([]any)
+	if len(latestChanges) != 1 || latestChanges[0].(map[string]any)["key"] != "banner" {
+		t.Fatalf("expected banner removal history change, got %v", latestChanges)
+	}
+
+	// GitHub off -> PUT returns 403 FEATURE_OFF, GET task/bug github returns {enabled:false, repos:[], items:[]}
+	code, featErr, _ := e.req("PUT", fmt.Sprintf("/api/v1/projects/%d/github", pid), pmTok, map[string]any{
+		"enabled": true, "repos": []string{"acme/app"},
+	})
+	if code != 403 || featErr.Code != "FEATURE_OFF" {
+		t.Fatalf("expected 403 FEATURE_OFF when github feature off, got code=%d err=%q", code, featErr.Code)
+	}
+	code, ghOffResp, _ := e.req("GET", fmt.Sprintf("/api/v1/tasks/%d/github", tk1ID), empTok, nil)
+	var ghOff map[string]any
+	_ = json.Unmarshal(ghOffResp.Data, &ghOff)
+	if code != 200 || ghOff["enabled"] != false {
+		t.Fatalf("expected {enabled:false} when feature off, got code=%d body=%v", code, ghOff)
+	}
+
+	// Re-enable github feature and test PR merged note = "acme/app #77"
+	feats["github"] = true
+	_, _, _ = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+	code, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/projects/%d/github", pid), pmTok, map[string]any{
+		"enabled": true, "repos": []string{"acme/app"},
+	})
+	if code != 200 {
+		t.Fatalf("save project github settings failed: %d", code)
+	}
+	whBody, _ := json.Marshal(map[string]any{
+		"action": "closed", "repository": map[string]any{"full_name": "acme/app"},
+		"pull_request": map[string]any{
+			"number": 77, "title": fmt.Sprintf("%v Fix bug", tk2["code"]),
+			"html_url": "https://github.com/acme/app/pull/77", "merged": true, "state": "closed",
+			"merged_at": "2026-03-04T12:00:00Z", "head": map[string]any{"ref": "main"}, "user": map[string]any{"login": "dev"},
+		},
+	})
+	mac := hmac.New(sha256.New, []byte(e.cfg.GithubWebhookSecret))
+	mac.Write(whBody)
+	whReq, _ := http.NewRequest("POST", e.srv.URL+"/api/v1/webhooks/github", bytes.NewReader(whBody))
+	whReq.Header.Set("X-GitHub-Event", "pull_request")
+	whReq.Header.Set("X-GitHub-Delivery", "deliv-contract-77")
+	whReq.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	if res, err := http.DefaultClient.Do(whReq); err != nil || res.StatusCode != 200 {
+		t.Fatalf("github pr webhook failed: %v", err)
+	}
+	var prNotifNote string
+	_ = e.db.QueryRow(`SELECT JSON_EXTRACT(data, '$.note') FROM notifications WHERE kind = 'github_pr_merged' ORDER BY id DESC LIMIT 1`).Scan(&prNotifNote)
+	if !strings.Contains(prNotifNote, "acme/app #77") {
+		t.Fatalf("expected github_pr_merged note 'acme/app #77', got %q", prNotifNote)
+	}
+	var pmGHNotif, empGHNotif int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user_id = ? AND kind = 'github_pr_merged' AND task_id = ?`, pmID, tk2ID).Scan(&pmGHNotif)
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user_id = ? AND kind = 'github_pr_merged' AND task_id = ?`, empID, tk2ID).Scan(&empGHNotif)
+	if pmGHNotif != 0 || empGHNotif != 1 {
+		t.Fatalf("expected github_pr_merged to notify assignee only (pm=%d emp=%d)", pmGHNotif, empGHNotif)
+	}
+
+	// 6. Search returns {q, hits}
+	code, srchResp, _ := e.req("GET", "/api/v1/search?q=CoreApp", empTok, nil)
+	var srchObj map[string]any
+	_ = json.Unmarshal(srchResp.Data, &srchObj)
+	hits, _ := srchObj["hits"].([]any)
+	if code != 200 || len(hits) == 0 || hits[0].(map[string]any)["kind"] != "project" {
+		t.Fatalf("expected {q, hits} with project hit, got code=%d body=%v", code, srchObj)
+	}
+
+	// 7. Monitoring share with user_ids & error key share_ids + seen allowed in read-only mode
+	code, mnResp, raw := e.req("POST", "/api/v1/monitoring/notes", monTok, map[string]any{
+		"kind": "problem", "title": "Observation", "body": "Checking progress",
+	})
+	if code != 201 {
+		t.Fatalf("create monitoring note failed (%d): %s", code, string(raw))
+	}
+	var mnObj map[string]any
+	_ = json.Unmarshal(mnResp.Data, &mnObj)
+	mnID := int64(mnObj["id"].(float64))
+
+	code, badShare, _ := e.req("POST", fmt.Sprintf("/api/v1/monitoring/notes/%d/share", mnID), monTok, map[string]any{
+		"user_ids": []int64{},
+	})
+	if code != 422 || badShare.Errors["share_ids"] == nil {
+		t.Fatalf("expected 422 with errors.share_ids, got code=%d errs=%v", code, badShare.Errors)
+	}
+	code, _, raw = e.req("POST", fmt.Sprintf("/api/v1/monitoring/notes/%d/share", mnID), monTok, map[string]any{
+		"user_ids": []int64{empID},
+	})
+	if code != 200 {
+		t.Fatalf("POST /monitoring/notes/share with user_ids failed (%d): %s", code, string(raw))
+	}
+
+	rules["read_only"] = map[string]any{"on": true, "message": "RO"}
+	_, _, _ = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+	code, _, raw = e.req("POST", fmt.Sprintf("/api/v1/monitoring/notes/%d/seen", mnID), empTok, nil)
+	if code != 200 {
+		t.Fatalf("expected POST /monitoring/notes/%d/seen allowed in read-only mode, got %d: %s", mnID, code, string(raw))
+	}
+	rules["read_only"] = map[string]any{"on": false, "message": ""}
+	_, _, _ = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+
+	// 8. Image attachment served with Content-Disposition: attachment
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	fw, _ := mw.CreateFormFile("file", "pic.png")
+	im := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	im.Set(0, 0, color.RGBA{R: 255, A: 255})
+	_ = png.Encode(fw, im)
+	_ = mw.Close()
+	upReq, _ := http.NewRequest("POST", fmt.Sprintf("%s/api/v1/tasks/%d/attachments", e.srv.URL, tk1ID), &mpBuf)
+	upReq.Header.Set("Authorization", "Bearer "+empTok)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upRes, err := http.DefaultClient.Do(upReq)
+	if err != nil || upRes.StatusCode != 201 {
+		t.Fatalf("upload image attachment failed: %v", err)
+	}
+	var attEnv struct {
+		Data map[string]any `json:"data"`
+	}
+	_ = json.NewDecoder(upRes.Body).Decode(&attEnv)
+	upRes.Body.Close()
+
+	dlRes, err := http.Get(attEnv.Data["url"].(string))
+	if err != nil || dlRes.StatusCode != 200 {
+		t.Fatalf("download image attachment failed: %v", err)
+	}
+	dlRes.Body.Close()
+	if cd := dlRes.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
+		t.Fatalf("expected image Content-Disposition attachment, got %q", cd)
+	}
+
+	// 9. Failed login with unknown email omits actor_id & target.id in audit JSON, AND audit filter works beyond 500 newer rows!
+	_, _, _ = e.req("POST", "/api/v1/auth/login", "", map[string]any{
+		"identifier": "missing-user@example.com", "password": "wrong",
+	})
+	code, audResp, _ := e.req("GET", "/api/v1/audit?action=login_failed", adminTok, nil)
+	if code != 200 {
+		t.Fatalf("GET /audit failed: %d", code)
+	}
+	var audRows []map[string]any
+	_ = json.Unmarshal(audResp.Data, &audRows)
+	if len(audRows) == 0 {
+		t.Fatalf("expected at least 1 login_failed audit row")
+	}
+	if _, hasActor := audRows[0]["actor_id"]; hasActor {
+		t.Fatalf("expected nil actor_id to be omitted from audit JSON, got %v", audRows[0])
+	}
+	tgt := audRows[0]["target"].(map[string]any)
+	if _, hasTID := tgt["id"]; hasTID {
+		t.Fatalf("expected nil target.id to be omitted from audit JSON, got %v", tgt)
+	}
+
+	// Insert an old distinct row with IP, changes JSON, and known actor email, then bury it under 5,100 newer bulk rows!
+	_, _ = e.db.Exec(`INSERT INTO audit_logs (actor_id, action, target_type, target_id, target_label, changes, ip, at) VALUES (?, 'user_changed', 'user', ?, 'Special Target', '[{"field":"job_title","from":"JuniorDev","to":"SeniorArch"}]', '198.51.100.77', '2026-01-01 00:00:00')`, pmID, empID)
+	vals := make([]string, 0, 500)
+	for i := 0; i < 500; i++ {
+		vals = append(vals, fmt.Sprintf("(%d, 'user_changed', 'user', %d, 'bulk', '2026-03-04 12:00:00')", adminID, empID))
+	}
+	bulkSQL := `INSERT INTO audit_logs (actor_id, action, target_type, target_id, target_label, at) VALUES ` + strings.Join(vals, ",")
+	for b := 0; b < 11; b++ {
+		if _, err := e.db.Exec(bulkSQL); err != nil {
+			t.Fatalf("bulk audit insert failed: %v", err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{"action_beyond_5000", "/api/v1/audit?action=login_failed"},
+		{"q_email_beyond_5000", "/api/v1/audit?q=pm@example.com"},
+		{"q_ip_beyond_5000", "/api/v1/audit?q=198.51.100.77"},
+		{"q_changes_beyond_5000", "/api/v1/audit?q=SeniorArch"},
+		{"q_action_words_beyond_5000", "/api/v1/audit?q=" + strings.ReplaceAll("failed sign-in", " ", "%20")},
+	} {
+		code, aResp, _ := e.req("GET", tc.query, adminTok, nil)
+		var rows []map[string]any
+		_ = json.Unmarshal(aResp.Data, &rows)
+		if code != 200 || len(rows) == 0 {
+			t.Fatalf("audit filter %s (%s) returned code=%d len=%d", tc.name, tc.query, code, len(rows))
+		}
+	}
+
+	// 10. Reports overview tie-breaker sort is deterministic across calls
+	_ = repTok
+	code1, r1, _ := e.req("GET", "/api/v1/reports/overview", ceoTok, nil)
+	code2, r2, _ := e.req("GET", "/api/v1/reports/overview", ceoTok, nil)
+	if code1 != 200 || code2 != 200 || string(r1.Data) != string(r2.Data) {
+		t.Fatalf("expected deterministic reports overview ordering, got codes=%d/%d", code1, code2)
+	}
+}
+
+func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
+	pw := "Password#1234"
+
+	// Part A: Without GIF_API_KEY, endpoints return 503 GIFS_UNAVAILABLE cleanly
+	eNoKey := newTestEnv(t)
+	eNoKey.seedUser("U1", "u1@example.com", "employee", pw, nil, nil)
+	u1TokNoKey := eNoKey.login("u1@example.com", pw)
+	code, noKeyErr, _ := eNoKey.req("GET", "/api/v1/gifs/trending", u1TokNoKey, nil)
+	if code != 503 || noKeyErr.Code != "GIFS_UNAVAILABLE" {
+		t.Fatalf("expected 503 GIFS_UNAVAILABLE without GIF_API_KEY, got code=%d errCode=%q", code, noKeyErr.Code)
+	}
+
+	// Minimal valid 1x1 GIF89a payload
+	validGif := []byte{
+		'G', 'I', 'F', '8', '9', 'a', 1, 0, 1, 0, 0x80, 0, 0,
+		0, 0, 0, 255, 255, 255, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b,
+	}
+	var mockSrvURL string
+	var sawSearchLangAr, sawRatingG bool
+	gifDown := false
+	mockGiphy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gifDown {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.URL.Path == "/files/g2.gif" {
+			w.Header().Set("Content-Type", "image/gif")
+			_, _ = w.Write(validGif)
+			return
+		}
+		if r.URL.Query().Get("api_key") != "giphy-test-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/trending":
+			if r.URL.Query().Get("rating") == "g" {
+				sawRatingG = true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id":    "g1",
+					"title": "Clapping",
+					"images": map[string]any{
+						"fixed_width_small": map[string]any{"url": mockSrvURL + "/files/g1-small.gif", "width": "100", "height": "80"},
+					},
+				}},
+				"pagination": map[string]any{"total_count": 5, "count": 1, "offset": 0},
+			})
+		case "/search":
+			if r.URL.Query().Get("rating") == "g" {
+				sawRatingG = true
+			}
+			if r.URL.Query().Get("lang") == "ar" {
+				sawSearchLangAr = true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id":    "g2",
+					"title": "Bravo",
+					"images": map[string]any{
+						"fixed_width_small": map[string]any{"url": mockSrvURL + "/files/g2-small.gif", "width": "120", "height": "90"},
+					},
+				}},
+				"pagination": map[string]any{"total_count": 2, "count": 1, "offset": 1},
+			})
+		case "/g2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"id":    "g2",
+					"title": "Bravo!",
+					"images": map[string]any{
+						"downsized": map[string]any{"url": mockSrvURL + "/files/g2.gif", "size": strconv.Itoa(len(validGif))},
+					},
+				},
+			})
+		case "/missing_gif":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockGiphy.Close()
+	mockSrvURL = mockGiphy.URL
+
+	e := newTestEnvWith(t, func(cfg *config.Config) {
+		cfg.GifAPIKey = "giphy-test-key"
+		cfg.GifAPIBase = mockGiphy.URL
+	})
+	ceoID := e.seedUser("CEO", "ceo@example.com", "ceo", pw, nil, nil)
+	_ = e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
+	emp1ID := e.seedUser("Emp1", "emp1@example.com", "employee", pw, nil, nil)
+	emp2ID := e.seedUser("Emp2", "emp2@example.com", "employee", pw, nil, nil)
+	_ = e.seedUser("Outsider", "out@example.com", "employee", pw, nil, nil)
+
+	ceoTok := e.login("ceo@example.com", pw)
+	pmTok := e.login("pm@example.com", pw)
+	emp1Tok := e.login("emp1@example.com", pw)
+	emp2Tok := e.login("emp2@example.com", pw)
+	outTok := e.login("out@example.com", pw)
+
+	// Create group (pm manages, emp1 + emp2 + ceo members) and direct chat (emp1 + emp2)
+	code, grpResp, raw := e.req("POST", "/api/v1/chats/groups", pmTok, map[string]any{
+		"name":       "Chat Features Group",
+		"member_ids": []int64{emp1ID, emp2ID, ceoID},
+	})
+	if code != 201 {
+		t.Fatalf("create group failed (%d): %s", code, string(raw))
+	}
+	var grp map[string]any
+	_ = json.Unmarshal(grpResp.Data, &grp)
+	gkey := grp["key"].(string)
+
+	code, dirResp, _ := e.req("POST", "/api/v1/chats/direct", emp1Tok, map[string]any{"user_id": emp2ID})
+	var dir map[string]any
+	_ = json.Unmarshal(dirResp.Data, &dir)
+	dkey := dir["key"].(string)
+
+	// Seed messages in group:
+	// m1: emp1 sends link message (also for hide/delete/shared test)
+	// m2: emp2 sends message with file (png), voice audio, and link punctuation edge cases
+	// m3: emp1 sends empty message for GIF send & delete-for-everyone
+	code, m1Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp1Tok, map[string]any{
+		"body": "Check https://example.com/Go_(language). and www.follow.dev/path،",
+	})
+	if code != 201 {
+		t.Fatalf("send m1 failed: %d", code)
+	}
+	var m1 map[string]any
+	_ = json.Unmarshal(m1Resp.Data, &m1)
+	_ = m1["id"]
+
+	code, m2Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp2Tok, map[string]any{
+		"body": "Second message https://docs.example.org/spec",
+	})
+	var m2 map[string]any
+	_ = json.Unmarshal(m2Resp.Data, &m2)
+	m2ID := int64(m2["id"].(float64))
+
+	code, m3Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp1Tok, map[string]any{
+		"body": "Message to react and delete",
+	})
+	var m3 map[string]any
+	_ = json.Unmarshal(m3Resp.Data, &m3)
+	m3ID := int64(m3["id"].(float64))
+
+	code, dmResp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", dkey), emp1Tok, map[string]any{
+		"body": "Direct msg",
+	})
+	var dm map[string]any
+	_ = json.Unmarshal(dmResp.Data, &dm)
+	dmID := int64(dm["id"].(float64))
+
+	// Upload PNG + PDF + Voice on m2 / m3
+	uploadBytes := func(tok string, mid int64, fieldFile, fname string, data []byte, voiceJSON string) string {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if voiceJSON != "" {
+			_ = mw.WriteField("voice", voiceJSON)
+		}
+		fw, _ := mw.CreateFormFile(fieldFile, fname)
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+		req, _ := http.NewRequest("POST", fmt.Sprintf("%s/api/v1/messages/%d/attachments", e.srv.URL, mid), &buf)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		res, err := http.DefaultClient.Do(req)
+		if err != nil || res.StatusCode != 201 {
+			b, _ := io.ReadAll(res.Body)
+			t.Fatalf("upload %s failed (%d): %s", fname, res.StatusCode, string(b))
+		}
+		var env apiResp
+		_ = json.NewDecoder(res.Body).Decode(&env)
+		res.Body.Close()
+		var obj map[string]any
+		_ = json.Unmarshal(env.Data, &obj)
+		return obj["url"].(string)
+	}
+
+	var pngBuf bytes.Buffer
+	im := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	im.Set(0, 0, color.RGBA{R: 255, A: 255})
+	_ = png.Encode(&pngBuf, im)
+	uploadBytes(emp2Tok, m2ID, "file", "shot.png", pngBuf.Bytes(), "")
+	uploadBytes(emp2Tok, m2ID, "file", "spec.pdf", []byte("%PDF-1.4\n..."), "")
+
+	// Upload voice on its own message so m2 stays with png+pdf and mVoice has voice (must NOT appear in shared!)
+	_, mvResp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp2Tok, map[string]any{"body": ""})
+	var mv map[string]any
+	_ = json.Unmarshal(mvResp.Data, &mv)
+	mvID := int64(mv["id"].(float64))
+	peaks := make([]int, 48)
+	peaksBytes, _ := json.Marshal(map[string]any{"duration_s": 5.2, "peaks": peaks})
+	uploadBytes(emp2Tok, mvID, "file", "voice.ogg", []byte("OggS\x00\x02audio"), string(peaksBytes))
+
+	// 1. Reactions
+	// Connect emp1 WebSocket to confirm live chat_message on reaction + delete
+	emp1WS, wsErr := wsDialAndAuth(t, e.srv.URL, emp1Tok)
+	if wsErr != nil {
+		t.Fatalf("ws dial failed: %v", wsErr)
+	}
+	defer emp1WS.Close()
+
+	// Invalid emoji cases -> 422 on emoji
+	for _, bad := range []string{"", "hi", "12", "👍👍", "🇺🇸🇬🇧", strings.Repeat("👍", 9)} {
+		code, rErr, _ := e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp1Tok, map[string]any{"emoji": bad})
+		if code != 422 || rErr.Errors["emoji"] == nil {
+			t.Fatalf("expected 422 on emoji %q, got code=%d errs=%v", bad, code, rErr.Errors)
+		}
+	}
+	// Non-member -> 404
+	code, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), outTok, map[string]any{"emoji": "👍"})
+	if code != 404 {
+		t.Fatalf("expected 404 reaction from non-member, got %d", code)
+	}
+
+	// emp1 -> 👍, pm -> 👍, emp2 -> ❤️ ; then emp1 replaces 👍 with 👨‍👩‍👧‍👦 (pm's 👍 stays older than ❤️!)
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp1Tok, map[string]any{"emoji": "👍"})
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), pmTok, map[string]any{"emoji": "👍"})
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp2Tok, map[string]any{"emoji": "❤️"})
+	code, rxResp, raw := e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp1Tok, map[string]any{"emoji": "👨‍👩‍👧‍👦"})
+	if code != 200 {
+		t.Fatalf("reaction ZWJ replace failed (%d): %s", code, string(raw))
+	}
+	var rxMsg map[string]any
+	_ = json.Unmarshal(rxResp.Data, &rxMsg)
+	rxList, _ := rxMsg["reactions"].([]any)
+	if len(rxList) != 3 || rxList[0].(map[string]any)["emoji"] != "👍" || rxList[1].(map[string]any)["emoji"] != "❤️" || rxList[2].(map[string]any)["emoji"] != "👨‍👩‍👧‍👦" {
+		t.Fatalf("expected 3 reactions ordered oldest-first [👍, ❤️, 👨‍👩‍👧‍👦], got %v", rxList)
+	}
+	if _, ok := readWSEventsUntil(t, emp1WS, time.Second, func(ev map[string]any) bool {
+		return ev["type"] == "chat_message" && ev["chat"] == gkey
+	}); !ok {
+		t.Fatalf("expected WS chat_message on reaction")
+	}
+
+	// Ensure reactions NEVER create notifications
+	var rxNotif int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE chat_key = ?`, gkey).Scan(&rxNotif)
+	if rxNotif != 0 {
+		t.Fatalf("expected 0 notifications for reactions, got %d", rxNotif)
+	}
+
+	// Remove reaction with emoji: null; when all removed -> reactions omitted!
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp1Tok, map[string]any{"emoji": nil})
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp2Tok, map[string]any{"emoji": nil})
+	_, clrResp, _ := e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), pmTok, map[string]any{"emoji": nil})
+	var clrMsg map[string]any
+	_ = json.Unmarshal(clrResp.Data, &clrMsg)
+	if _, hasRx := clrMsg["reactions"]; hasRx {
+		t.Fatalf("expected reactions key omitted when empty, got %v", clrMsg["reactions"])
+	}
+
+	// 2. GIF search, trending & send
+	// Arabic trending/search passes lang=ar & rating=g
+	code, trResp, raw := e.req("GET", "/api/v1/gifs/trending?limit=1", emp1Tok, nil)
+	if code != 200 {
+		t.Fatalf("GET /gifs/trending failed (%d): %s", code, string(raw))
+	}
+	var trObj map[string]any
+	_ = json.Unmarshal(trResp.Data, &trObj)
+	if trObj["next"] != "1" || len(trObj["items"].([]any)) != 1 || !sawRatingG {
+		t.Fatalf("unexpected trending response (%v), sawRatingG=%v", trObj, sawRatingG)
+	}
+
+	code, srResp, _ := e.req("GET", "/api/v1/gifs/search?q=clap&limit=24&pos=1", emp1Tok, nil)
+	var srObj map[string]any
+	_ = json.Unmarshal(srResp.Data, &srObj)
+	if code != 200 || srObj["next"] != nil || !sawSearchLangAr {
+		t.Fatalf("unexpected search response (%v), sawLangAr=%v", srObj, sawSearchLangAr)
+	}
+
+	// Non-author cannot attach GIF (403); non-member -> 404; invalid gif_id -> 422 on gif_id
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), emp2Tok, map[string]any{"gif_id": "g2"})
+	if code != 403 {
+		t.Fatalf("expected 403 sending gif to another user's message, got %d", code)
+	}
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), outTok, map[string]any{"gif_id": "g2"})
+	if code != 404 {
+		t.Fatalf("expected 404 sending gif as non-member, got %d", code)
+	}
+	code, badGifErr, _ := e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), emp1Tok, map[string]any{"gif_id": "missing_gif"})
+	if code != 422 || badGifErr.Errors["gif_id"] == nil {
+		t.Fatalf("expected 422 on gif_id for missing_gif, got code=%d errs=%v", code, badGifErr.Errors)
+	}
+
+	// Valid GIF send saves attachment locally & returns attachment JSON
+	code, sgResp, raw := e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), emp1Tok, map[string]any{"gif_id": "g2"})
+	if code != 201 {
+		t.Fatalf("POST /messages/%d/gif failed (%d): %s", m3ID, code, string(raw))
+	}
+	var sgAtt map[string]any
+	_ = json.Unmarshal(sgResp.Data, &sgAtt)
+	gifDLURL := sgAtt["url"].(string)
+	if sgAtt["mime"] != "image/gif" || !strings.HasSuffix(sgAtt["name"].(string), ".gif") {
+		t.Fatalf("unexpected gif attachment object: %v", sgAtt)
+	}
+
+	// Disable GIFs feature switch -> non-CEO 403 FEATURE_OFF, CEO still works!
+	_, advGet, _ := e.req("GET", "/api/v1/admin/advanced", ceoTok, nil)
+	var advData map[string]any
+	_ = json.Unmarshal(advGet.Data, &advData)
+	rules := advData["rules"].(map[string]any)
+	feats := rules["features"].(map[string]any)
+	feats["gifs"] = false
+	_, _, _ = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+	code, gOffErr, _ := e.req("GET", "/api/v1/gifs/trending", emp1Tok, nil)
+	if code != 403 || gOffErr.Code != "FEATURE_OFF" {
+		t.Fatalf("expected 403 FEATURE_OFF when features.gifs=false, got code=%d errCode=%q", code, gOffErr.Code)
+	}
+	code, _, _ = e.req("GET", "/api/v1/gifs/trending", ceoTok, nil)
+	if code != 200 {
+		t.Fatalf("expected CEO exempt from features.gifs=false, got %d", code)
+	}
+	feats["gifs"] = true
+	_, _, _ = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+
+	// Downstream GIF API outage -> 503 GIFS_UNAVAILABLE
+	gifDown = true
+	code, downErr, _ := e.req("GET", "/api/v1/gifs/search?q=test", emp1Tok, nil)
+	if code != 503 || downErr.Code != "GIFS_UNAVAILABLE" {
+		t.Fatalf("expected 503 GIFS_UNAVAILABLE when upstream fails, got code=%d err=%q", code, downErr.Code)
+	}
+	gifDown = false
+
+	// 3. Shared endpoint BEFORE hide/delete checks media (shot.png + Bravo!.gif), files (spec.pdf), links, excluding voice!
+	code, shResp, raw := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/shared", gkey), emp1Tok, nil)
+	if code != 200 {
+		t.Fatalf("GET /shared failed (%d): %s", code, string(raw))
+	}
+	var sh map[string]any
+	_ = json.Unmarshal(shResp.Data, &sh)
+	shMedia := sh["media"].([]any)
+	shFiles := sh["files"].([]any)
+	shLinks := sh["links"].([]any)
+	if len(shMedia) != 2 || len(shFiles) != 1 || len(shLinks) != 3 {
+		t.Fatalf("expected 2 media, 1 file, 3 links (and 0 voice), got media=%d files=%d links=%d (%s)", len(shMedia), len(shFiles), len(shLinks), string(raw))
+	}
+	// Check link punctuation & www normalization on m1 (oldest of the 3 links, so index 2 in newest-first)
+	lWWW := shLinks[2].(map[string]any)
+	lParen := shLinks[1].(map[string]any)
+	if lWWW["link"] != "www.follow.dev/path" || lWWW["href"] != "https://www.follow.dev/path" {
+		t.Fatalf("expected www normalization stripping Arabic comma, got %v", lWWW)
+	}
+	if lParen["link"] != "https://example.com/Go_(language)" {
+		t.Fatalf("expected balanced parens preserved & trailing dot stripped, got %v", lParen)
+	}
+	// `?from=emp1ID` filters to emp1's shared items only
+	code, shFromResp, _ := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/shared?from=%d", gkey, emp1ID), emp1Tok, nil)
+	var shFrom map[string]any
+	_ = json.Unmarshal(shFromResp.Data, &shFrom)
+	if code != 200 || len(shFrom["files"].([]any)) != 0 || len(shFrom["media"].([]any)) != 1 {
+		t.Fatalf("expected filtered shared from emp1 to have 1 media and 0 files, got %v", shFrom)
+	}
+
+	// 4. Delete for me (`POST /messages/{id}/hide`)
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/hide", m2ID), outTok, nil)
+	if code != 404 {
+		t.Fatalf("expected 404 hide for non-member, got %d", code)
+	}
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/hide", m2ID), emp1Tok, nil)
+	if code != 200 {
+		t.Fatalf("hide m2 failed: %d", code)
+	}
+	// emp1 no longer sees m2 in messages or shared; emp2 still does!
+	_, msgs1Resp, _ := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp1Tok, nil)
+	var msgs1 []map[string]any
+	_ = json.Unmarshal(msgs1Resp.Data, &msgs1)
+	for _, m := range msgs1 {
+		if int64(m["id"].(float64)) == m2ID {
+			t.Fatalf("expected hidden m2 absent from emp1's messages")
+		}
+	}
+	_, msgs2Resp, _ := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp2Tok, nil)
+	var msgs2 []map[string]any
+	_ = json.Unmarshal(msgs2Resp.Data, &msgs2)
+	foundM2ForEmp2 := false
+	for _, m := range msgs2 {
+		if int64(m["id"].(float64)) == m2ID {
+			foundM2ForEmp2 = true
+		}
+	}
+	if !foundM2ForEmp2 {
+		t.Fatalf("expected m2 still visible to emp2 after emp1 hid it")
+	}
+	_, shAfterHideResp, _ := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/shared", gkey), emp1Tok, nil)
+	var shAfterHide map[string]any
+	_ = json.Unmarshal(shAfterHideResp.Data, &shAfterHide)
+	if len(shAfterHide["files"].([]any)) != 0 {
+		t.Fatalf("expected m2's pdf excluded from emp1's /shared after hide, got %v", shAfterHide["files"])
+	}
+
+	// Hide mvID (latest) too -> emp1's last_message in /chats becomes m3 (and unread drops!)
+	_, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/hide", mvID), emp1Tok, nil)
+	_, convResp, _ := e.req("GET", "/api/v1/chats", emp1Tok, nil)
+	var convs []map[string]any
+	_ = json.Unmarshal(convResp.Data, &convs)
+	for _, c := range convs {
+		if c["key"] == gkey {
+			lm := c["last_message"].(map[string]any)
+			if int64(lm["id"].(float64)) != m3ID || int(c["unread"].(float64)) != 0 {
+				t.Fatalf("expected gkey last_message=m3 (%d) & unread=0 for emp1 after hiding m2+mv, got lm=%v unread=%v", m3ID, lm["id"], c["unread"])
+			}
+		}
+	}
+
+	// 5. Delete for everyone (`DELETE /messages/{id}`)
+	// React to m3 again so we confirm reactions are cleared too
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp2Tok, map[string]any{"emoji": "❤️"})
+
+	// Non-group (direct) -> 403; regular member or outsider -> 403 / 404
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", dmID), emp1Tok, nil)
+	if code != 403 {
+		t.Fatalf("expected 403 deleting direct message for everyone, got %d", code)
+	}
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", m3ID), emp1Tok, nil)
+	if code != 403 {
+		t.Fatalf("expected 403 deleting group message by non-manager, got %d", code)
+	}
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", m3ID), outTok, nil)
+	if code != 404 {
+		t.Fatalf("expected 404 deleting group message by non-member, got %d", code)
+	}
+
+	// Group manager (or CEO in group) deletes m3 -> returns deleted: true, body: "", files cleared, reaction cleared, file on disk gone!
+	code, delResp, raw := e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", m3ID), pmTok, nil)
+	if code != 200 {
+		t.Fatalf("DELETE /messages/%d failed (%d): %s", m3ID, code, string(raw))
+	}
+	var delMsg map[string]any
+	_ = json.Unmarshal(delResp.Data, &delMsg)
+	if delMsg["deleted"] != true || delMsg["body"] != "" || len(delMsg["files"].([]any)) != 0 || delMsg["reactions"] != nil {
+		t.Fatalf("unexpected deleted message payload: %v", delMsg)
+	}
+	// Repeating delete is idempotent
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", m3ID), ceoTok, nil)
+	if code != 200 {
+		t.Fatalf("idempotent second DELETE failed: %d", code)
+	}
+	// Stored attachment URL now 404s AND reacting to deleted message returns 422!
+	dlAfterDel, dlErr := http.Get(gifDLURL)
+	if dlErr != nil || dlAfterDel.StatusCode != 404 {
+		t.Fatalf("expected deleted message GIF attachment to return 404, got err=%v code=%v", dlErr, dlAfterDel)
+	}
+	dlAfterDel.Body.Close()
+	code, rxDelErr, _ := e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp2Tok, map[string]any{"emoji": "👍"})
+	if code != 422 {
+		t.Fatalf("expected 422 reacting to deleted message, got %d (%v)", code, rxDelErr)
 	}
 }

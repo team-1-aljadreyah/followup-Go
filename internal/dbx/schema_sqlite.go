@@ -356,7 +356,23 @@ var sqliteStatements = []string{
 		body TEXT NOT NULL,
 		reply_to_id INTEGER REFERENCES messages(id),
 		mentions TEXT NOT NULL DEFAULT '[]',
+		deleted_at TEXT,
 		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE TABLE IF NOT EXISTS message_reactions (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		emoji TEXT NOT NULL,
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(message_id, user_id)
+	)`,
+	`CREATE TABLE IF NOT EXISTS message_hidden (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(message_id, user_id)
 	)`,
 	`CREATE TABLE IF NOT EXISTS chat_reads (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,

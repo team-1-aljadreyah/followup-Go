@@ -222,6 +222,13 @@ func (s *Service) HandleUpload(ownerType string) http.HandlerFunc {
 			httpx.HandleErr(w, r, httpx.ErrForbidden("api.attachments.upload_forbidden"))
 			return
 		}
+		if ownerType == "message" {
+			var delRaw any
+			if err := s.db.QueryRowContext(r.Context(), `SELECT deleted_at FROM messages WHERE id = ?`, id).Scan(&delRaw); err == nil && dbx.ParseTime(delRaw) != nil {
+				httpx.HandleErr(w, r, httpx.ErrValidation("file", "api.chat.message_deleted"))
+				return
+			}
+		}
 
 		if err := r.ParseMultipartForm(MaxFileBytes + (1 << 20)); err != nil {
 			httpx.HandleErr(w, r, httpx.ErrValidation("file", "api.attachments.file_required"))
@@ -342,7 +349,7 @@ func (s *Service) HandleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dispType := "attachment"
-	if len(rec.Voice) > 0 || strings.HasPrefix(rec.Mime, "audio/") || strings.HasPrefix(rec.Mime, "image/") {
+	if len(rec.Voice) > 0 || strings.HasPrefix(rec.Mime, "audio/") {
 		dispType = "inline"
 	}
 	w.Header().Set("Content-Type", rec.Mime)
@@ -402,6 +409,55 @@ func (s *Service) uploadRegular(ctx context.Context, u *store.User, ownerType st
 		return Record{}, httpx.ErrValidation("file", "api.attachments.max_files", map[string]any{"max": MaxFiles})
 	}
 
+	displayName := support.TruncateRunes(filepath.Base(hdr.Filename), 200)
+	mime := CanonicalMimes[ext]
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	return s.persistFile(ctx, u.ID, ownerType, ownerID, displayName, ext, mime, raw)
+}
+
+// CanUploadToMessage verifies chat membership, authorship, and that the target message is not deleted.
+func (s *Service) CanUploadToMessage(ctx context.Context, u *store.User, msgID int64) (bool, error) {
+	canAdd, _, err := s.authorizeAccess(ctx, u, "message", msgID)
+	if err != nil {
+		return false, err
+	}
+	if !canAdd {
+		return false, httpx.ErrForbidden("api.attachments.upload_forbidden")
+	}
+	var delRaw any
+	if err := s.db.QueryRowContext(ctx, `SELECT deleted_at FROM messages WHERE id = ?`, msgID).Scan(&delRaw); err == nil && dbx.ParseTime(delRaw) != nil {
+		return false, httpx.ErrValidation("gif_id", "api.chat.message_deleted")
+	}
+	return true, nil
+}
+
+// SaveMessageBytes validates limits, persists an image/file attachment for a message, and notifies chat subscribers.
+func (s *Service) SaveMessageBytes(ctx context.Context, u *store.User, msgID int64, displayName, ext, mime string, raw []byte) (Record, error) {
+	if _, err := s.CanUploadToMessage(ctx, u, msgID); err != nil {
+		return Record{}, err
+	}
+	if len(raw) == 0 {
+		return Record{}, httpx.ErrValidation("file", "api.attachments.empty_file")
+	}
+	if len(raw) > MaxFileBytes {
+		return Record{}, httpx.ErrValidation("file", "api.attachments.too_large")
+	}
+	var count int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE owner_type = 'message' AND owner_id = ?`, msgID).Scan(&count)
+	if count >= MaxFiles {
+		return Record{}, httpx.ErrValidation("file", "api.attachments.max_files", map[string]any{"max": MaxFiles})
+	}
+	rec, err := s.persistFile(ctx, u.ID, "message", msgID, support.TruncateRunes(displayName, 200), ext, mime, raw)
+	if err != nil {
+		return Record{}, err
+	}
+	s.emitChatAttachmentUpdate(ctx, "message", msgID)
+	return rec, nil
+}
+
+func (s *Service) persistFile(ctx context.Context, userID int64, ownerType string, ownerID int64, displayName, ext, mime string, raw []byte) (Record, error) {
 	diskRel := fmt.Sprintf("attachments/%s/%d/%s.%s", ownerType, ownerID, uuid.NewString(), ext)
 	fullPath := filepath.Join(s.cfg.StorageRoot, filepath.FromSlash(diskRel))
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
@@ -411,31 +467,55 @@ func (s *Service) uploadRegular(ctx context.Context, u *store.User, ownerType st
 		return Record{}, err
 	}
 
-	displayName := support.TruncateRunes(filepath.Base(hdr.Filename), 200)
-	mime := CanonicalMimes[ext]
-	if mime == "" {
-		mime = "application/octet-stream"
-	}
 	now := time.Now().UTC()
 	nowStr := dbx.FormatDBTime(now)
 	var id int64
-	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO attachments (owner_type, owner_id, name, size, mime, disk_path, uploaded_by, at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		`, ownerType, ownerID, displayName, int64(len(raw)), mime, diskRel, u.ID, nowStr)
+		`, ownerType, ownerID, displayName, int64(len(raw)), mime, diskRel, userID, nowStr)
 		if err != nil {
 			return err
 		}
 		id, _ = res.LastInsertId()
-		s.logHistoryTx(ctx, tx, ownerType, ownerID, u.ID, "attachment_added", displayName)
+		s.logHistoryTx(ctx, tx, ownerType, ownerID, userID, "attachment_added", displayName)
 		return nil
 	})
 	if err != nil {
 		_ = os.Remove(fullPath)
 		return Record{}, err
 	}
-	return Record{ID: id, OwnerType: ownerType, OwnerID: ownerID, Name: displayName, Size: int64(len(raw)), Mime: mime, DiskPath: diskRel, UploadedBy: u.ID, At: &now}, nil
+	return Record{ID: id, OwnerType: ownerType, OwnerID: ownerID, Name: displayName, Size: int64(len(raw)), Mime: mime, DiskPath: diskRel, UploadedBy: userID, At: &now}, nil
+}
+
+// DeleteForMessageTx deletes all attachment rows for a message inside an active transaction and returns their disk paths.
+func (s *Service) DeleteForMessageTx(ctx context.Context, tx *sql.Tx, msgID int64) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT disk_path FROM attachments WHERE owner_type = 'message' AND owner_id = ?`, msgID)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for rows.Next() {
+		var dp string
+		if rows.Scan(&dp) == nil && dp != "" {
+			paths = append(paths, dp)
+		}
+	}
+	_ = rows.Close()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM attachments WHERE owner_type = 'message' AND owner_id = ?`, msgID); err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+// RemoveDiskFiles removes stored attachment files under StorageRoot (ignoring missing files).
+func (s *Service) RemoveDiskFiles(diskPaths []string) {
+	for _, dp := range diskPaths {
+		if dp != "" {
+			_ = os.Remove(filepath.Join(s.cfg.StorageRoot, filepath.FromSlash(dp)))
+		}
+	}
 }
 
 func (s *Service) uploadVoice(ctx context.Context, u *store.User, ownerType string, ownerID int64, file multipart.File, hdr *multipart.FileHeader, rawVoice string) (Record, error) {
@@ -465,7 +545,7 @@ func (s *Service) uploadVoice(ctx context.Context, u *store.User, ownerType stri
 	if len(raw) > MaxVoiceBytes {
 		return Record{}, httpx.ErrValidation("file", "api.attachments.voice_too_large")
 	}
-	dur, okDur := voice["duration_s"].(float64)
+	dur, okDur := toFloat64(voice["duration_s"])
 	if !okDur || math.IsNaN(dur) || math.IsInf(dur, 0) || dur <= 0 || dur > MaxVoiceSeconds {
 		return Record{}, httpx.ErrValidation("voice", "api.attachments.voice_duration")
 	}
@@ -475,7 +555,7 @@ func (s *Service) uploadVoice(ctx context.Context, u *store.User, ownerType stri
 	}
 	peaks := make([]int, VoicePeaks)
 	for i, pv := range peaksRaw {
-		pf, ok := pv.(float64)
+		pf, ok := toFloat64(pv)
 		if !ok || float64(int(pf)) != pf || int(pf) < 0 || int(pf) > 100 {
 			return Record{}, httpx.ErrValidation("voice", "api.attachments.voice_peaks")
 		}
@@ -644,4 +724,20 @@ func containsInt64(arr []int64, target int64) bool {
 
 func sanitizeFilename(name string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(name, `"`, ""), "\n", "")
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		if f, err := x.Float64(); err == nil {
+			return f, true
+		}
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	}
+	return 0, false
 }

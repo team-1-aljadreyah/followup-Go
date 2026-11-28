@@ -29,6 +29,9 @@ func main() {
 			log.Fatalf("sqlite bootstrap failed: %v", err)
 		}
 	}
+	if err := db.EnsureChatExtensions(context.Background()); err != nil {
+		log.Fatalf("chat schema setup failed: %v", err)
+	}
 
 	application := app.New(cfg, db)
 	application.Push.StartWorker()
@@ -38,6 +41,7 @@ func main() {
 	// Optional in-process daily reminder scheduler (baghdad 08:00), idempotent via dedup_key.
 	stopSched := make(chan struct{})
 	if strings.EqualFold(os.Getenv("ENABLE_DAILY_SCHEDULER"), "true") || os.Getenv("ENABLE_DAILY_SCHEDULER") == "1" {
+		log.Printf("daily reminder scheduler enabled (08:00 %s)", cfg.WorkingTimezone)
 		go func() {
 			ticker := time.NewTicker(15 * time.Minute)
 			defer ticker.Stop()

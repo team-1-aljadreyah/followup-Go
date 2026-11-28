@@ -28,11 +28,13 @@ type Config struct {
 	AllowedOrigins     []string
 	AllowedPatterns    []string
 	TrustedProxyCIDRs  []string
-	StorageRoot        string
-	GithubWebhookSecret string
-	VAPIDSubject       string
-	VAPIDPublicKey     string
-	VAPIDPrivateKey    string
+	StorageRoot          string
+	GithubWebhookSecret  string
+	GifAPIKey            string
+	GifAPIBase           string
+	VAPIDSubject         string
+	VAPIDPublicKey       string
+	VAPIDPrivateKey      string
 	RateLimitLoginPerMin int
 	RateLimitAPIPerMin   int
 }
@@ -70,9 +72,11 @@ func Load(envPaths ...string) Config {
 		AllowedOrigins:      splitCSV(envStr("FRONTEND_ALLOWED_ORIGINS", "https://follow.ama8.uk")),
 		AllowedPatterns:     splitCSV(envStr("FRONTEND_ALLOWED_ORIGIN_PATTERNS", "")),
 		TrustedProxyCIDRs:   splitCSV(envStr("TRUSTED_PROXY_CIDRS", "")),
-		StorageRoot:         root,
-		GithubWebhookSecret: envStr("GITHUB_WEBHOOK_SECRET", ""),
-		VAPIDSubject:        envStr("VAPID_SUBJECT", "mailto:support@ama8.uk"),
+		StorageRoot:          root,
+		GithubWebhookSecret:  envStr("GITHUB_WEBHOOK_SECRET", ""),
+		GifAPIKey:            strings.TrimSpace(envStr("GIF_API_KEY", "")),
+		GifAPIBase:           strings.TrimRight(envStr("GIF_API_BASE", "https://api.giphy.com/v1/gifs"), "/"),
+		VAPIDSubject:         envStr("VAPID_SUBJECT", "mailto:support@ama8.uk"),
 		VAPIDPublicKey:      strings.TrimSpace(envStr("VAPID_PUBLIC_KEY", "")),
 		VAPIDPrivateKey:     strings.TrimSpace(envStr("VAPID_PRIVATE_KEY", "")),
 		RateLimitLoginPerMin: envInt("RATE_LIMIT_LOGIN", 30),

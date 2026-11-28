@@ -66,6 +66,78 @@ func (d *DB) IsSQLite() bool {
 	return d.Driver == "sqlite"
 }
 
+// EnsureChatExtensions idempotently ensures chat reaction, hide, and soft-delete schema elements exist on MySQL/SQLite.
+func (d *DB) EnsureChatExtensions(ctx context.Context) error {
+	var dummy any
+	err := d.QueryRowContext(ctx, `SELECT deleted_at FROM messages LIMIT 1`).Scan(&dummy)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "unknown column") || strings.Contains(msg, "no such column") {
+			ddl := `ALTER TABLE messages ADD COLUMN deleted_at TIMESTAMP NULL DEFAULT NULL`
+			if d.IsSQLite() {
+				ddl = `ALTER TABLE messages ADD COLUMN deleted_at TEXT`
+			}
+			if _, aerr := d.ExecContext(ctx, ddl); aerr != nil {
+				return fmt.Errorf("add messages.deleted_at: %w", aerr)
+			}
+		}
+	}
+
+	if d.IsSQLite() {
+		_, err = d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS message_reactions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			emoji TEXT NOT NULL,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(message_id, user_id)
+		)`)
+		if err != nil {
+			return fmt.Errorf("create sqlite message_reactions: %w", err)
+		}
+		_, err = d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS message_hidden (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(message_id, user_id)
+		)`)
+		if err != nil {
+			return fmt.Errorf("create sqlite message_hidden: %w", err)
+		}
+		return nil
+	}
+
+	if _, err := d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS message_reactions (
+		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+		message_id bigint(20) unsigned NOT NULL,
+		user_id bigint(20) unsigned NOT NULL,
+		emoji varchar(32) NOT NULL,
+		created_at timestamp NOT NULL DEFAULT current_timestamp(),
+		PRIMARY KEY (id),
+		UNIQUE KEY message_reactions_message_user_unique (message_id, user_id),
+		KEY message_reactions_message_id_index (message_id),
+		CONSTRAINT message_reactions_message_id_foreign FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE,
+		CONSTRAINT message_reactions_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`); err != nil {
+		return fmt.Errorf("create mysql message_reactions: %w", err)
+	}
+	if _, err := d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS message_hidden (
+		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+		message_id bigint(20) unsigned NOT NULL,
+		user_id bigint(20) unsigned NOT NULL,
+		created_at timestamp NOT NULL DEFAULT current_timestamp(),
+		PRIMARY KEY (id),
+		UNIQUE KEY message_hidden_message_user_unique (message_id, user_id),
+		KEY message_hidden_user_id_index (user_id),
+		CONSTRAINT message_hidden_message_id_foreign FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE,
+		CONSTRAINT message_hidden_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`); err != nil {
+		return fmt.Errorf("create mysql message_hidden: %w", err)
+	}
+	return nil
+}
+
 func (d *DB) ForUpdate() string {
 	if d.Driver == "mysql" {
 		return " FOR UPDATE"
