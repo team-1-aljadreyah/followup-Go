@@ -1592,7 +1592,7 @@ func TestContractFixesParts1To3(t *testing.T) {
 		t.Fatalf("expected deterministic reports overview ordering, got codes=%d/%d", code1, code2)
 	}
 }
-<<<<<<< HEAD
+
 
 func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	pw := "Password#1234"
@@ -2044,5 +2044,4 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 		t.Fatalf("expected 422 reacting to deleted message, got %d (%v)", code, rxDelErr)
 	}
 }
-=======
->>>>>>> bebfefe1d7adeccf46c18dd2af26ddd5ce7a2ec7
+
