@@ -1593,6 +1593,10 @@ func TestContractFixesParts1To3(t *testing.T) {
 	}
 }
 
+
+
+
+
 func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	pw := "Password#1234"
 
@@ -2042,4 +2046,9 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	if code != 422 {
 		t.Fatalf("expected 422 reacting to deleted message, got %d (%v)", code, rxDelErr)
 	}
+
 }
+
+    }
+
+
