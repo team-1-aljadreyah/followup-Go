@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"github.com/go-chi/chi/v5"
 
@@ -346,15 +347,19 @@ func (s *Service) HandleConversations(w http.ResponseWriter, r *http.Request) {
 		var msgIDs []int64
 
 		loadUnreads := func() {
-			uArgs := make([]any, 0, len(visibleKeys)+2)
+			uArgs := make([]any, 0, len(visibleKeys)+3)
 			uArgs = append(uArgs, u.ID)
 			uArgs = append(uArgs, keyArgs...)
-			uArgs = append(uArgs, u.ID)
+			uArgs = append(uArgs, u.ID, u.ID)
 			q := fmt.Sprintf(`
 				SELECT m.chat_key, COUNT(*)
 				FROM messages m
 				LEFT JOIN chat_reads cr ON cr.chat_key = m.chat_key AND cr.user_id = ?
-				WHERE m.chat_key IN (%s) AND m.author_id != ? AND m.id > COALESCE(cr.last_message_id, 0)
+				WHERE m.chat_key IN (%s)
+				  AND m.author_id != ?
+				  AND m.deleted_at IS NULL
+				  AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = m.id AND mh.user_id = ?)
+				  AND m.id > COALESCE(cr.last_message_id, 0)
 				GROUP BY m.chat_key
 			`, ph)
 			rows, err := s.db.QueryContext(ctx, q, uArgs...)
@@ -371,17 +376,21 @@ func (s *Service) HandleConversations(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		loadLatest := func() {
+			lArgs := make([]any, 0, len(visibleKeys)+1)
+			lArgs = append(lArgs, keyArgs...)
+			lArgs = append(lArgs, u.ID)
 			q := fmt.Sprintf(`
-				SELECT m.id, m.chat_key, m.author_id, m.body, m.reply_to_id, m.mentions, m.created_at
+				SELECT m.id, m.chat_key, m.author_id, m.body, m.reply_to_id, m.mentions, m.deleted_at, m.created_at
 				FROM messages m
 				JOIN (
 					SELECT chat_key, MAX(id) AS max_id
-					FROM messages
-					WHERE chat_key IN (%s)
-					GROUP BY chat_key
+					FROM messages m2
+					WHERE m2.chat_key IN (%s)
+					  AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = m2.id AND mh.user_id = ?)
+					GROUP BY m2.chat_key
 				) latest ON latest.max_id = m.id
 			`, ph)
-			rows, err := s.db.QueryContext(ctx, q, keyArgs...)
+			rows, err := s.db.QueryContext(ctx, q, lArgs...)
 			if err != nil {
 				return
 			}
@@ -406,11 +415,12 @@ func (s *Service) HandleConversations(w http.ResponseWriter, r *http.Request) {
 		}
 
 		filesByMsg, _ := s.attachments.ListForMessages(ctx, msgIDs, u.ID)
+		reactionsByMsg := s.loadReactionsForMessages(ctx, msgIDs)
 		for _, conv := range conversations {
 			k := conv["key"].(string)
 			conv["unread"] = unreads[k]
 			if m, ok := lastMsgs[k]; ok {
-				conv["last_message"] = m.toJSON(filesByMsg[m.id])
+				conv["last_message"] = m.toJSON(filesByMsg[m.id], reactionsByMsg[m.id])
 			}
 		}
 	}
@@ -443,8 +453,8 @@ func (s *Service) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	hasLimit := limitStr != ""
 	limit, _ := strconv.Atoi(limitStr)
 
-	q := `SELECT id, chat_key, author_id, body, reply_to_id, mentions, created_at FROM messages WHERE chat_key = ?`
-	args := []any{key}
+	q := `SELECT id, chat_key, author_id, body, reply_to_id, mentions, deleted_at, created_at FROM messages WHERE chat_key = ? AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = messages.id AND mh.user_id = ?)`
+	args := []any{key, u.ID}
 	if before > 0 {
 		q += ` AND id < ?`
 		args = append(args, before)
@@ -484,9 +494,10 @@ func (s *Service) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	filesByMsg, _ := s.attachments.ListForMessages(r.Context(), ids, u.ID)
+	reactionsByMsg := s.loadReactionsForMessages(r.Context(), ids)
 	out := make([]map[string]any, 0, len(list))
 	for _, m := range list {
-		out = append(out, m.toJSON(filesByMsg[m.id]))
+		out = append(out, m.toJSON(filesByMsg[m.id], reactionsByMsg[m.id]))
 	}
 	httpx.Success(w, out)
 }
@@ -588,7 +599,7 @@ func (s *Service) HandleSend(w http.ResponseWriter, r *http.Request) {
 	s.ws.NotifyChatMessage(members, key, msgID)
 
 	msg := msgRow{id: msgID, chatKey: key, authorID: u.ID, body: body, replyTo: replyTo, mentions: mentions, createdAt: &now}
-	httpx.Success(w, msg.toJSON([]map[string]any{}), http.StatusCreated)
+	httpx.Success(w, msg.toJSON([]map[string]any{}, nil), http.StatusCreated)
 }
 
 func (s *Service) HandleMarkRead(w http.ResponseWriter, r *http.Request) {
@@ -862,7 +873,11 @@ func (s *Service) buildConversation(ctx context.Context, key string, userID int6
 	_ = s.db.QueryRowContext(ctx, `SELECT last_message_id FROM chat_reads WHERE chat_key = ? AND user_id = ?`, key, userID).Scan(&lastRead)
 
 	var unread int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE chat_key = ? AND id > ? AND author_id != ?`, key, lastRead, userID).Scan(&unread)
+	_ = s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM messages
+		WHERE chat_key = ? AND id > ? AND author_id != ? AND deleted_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = messages.id AND mh.user_id = ?)
+	`, key, lastRead, userID, userID).Scan(&unread)
 
 	out := map[string]any{
 		"key":        key,
@@ -878,10 +893,16 @@ func (s *Service) buildConversation(ctx context.Context, key string, userID int6
 		out["title_en"] = titleEn.String
 	}
 
-	row := s.db.QueryRowContext(ctx, `SELECT id, chat_key, author_id, body, reply_to_id, mentions, created_at FROM messages WHERE chat_key = ? ORDER BY id DESC LIMIT 1`, key)
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, chat_key, author_id, body, reply_to_id, mentions, deleted_at, created_at
+		FROM messages
+		WHERE chat_key = ? AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = messages.id AND mh.user_id = ?)
+		ORDER BY id DESC LIMIT 1
+	`, key, userID)
 	if m, err := scanMsgRow(row); err == nil {
 		filesByMsg, _ := s.attachments.ListForMessages(ctx, []int64{m.id}, userID)
-		out["last_message"] = m.toJSON(filesByMsg[m.id])
+		reactionsByMsg := s.loadReactionsForMessages(ctx, []int64{m.id})
+		out["last_message"] = m.toJSON(filesByMsg[m.id], reactionsByMsg[m.id])
 	}
 	return out
 }
@@ -959,10 +980,11 @@ type msgRow struct {
 	body      string
 	replyTo   *int64
 	mentions  []int64
+	deletedAt *time.Time
 	createdAt *time.Time
 }
 
-func (m msgRow) toJSON(files []map[string]any) map[string]any {
+func (m msgRow) toJSON(files []map[string]any, reactions []map[string]any) map[string]any {
 	if files == nil {
 		files = []map[string]any{}
 	}
@@ -970,17 +992,30 @@ func (m msgRow) toJSON(files []map[string]any) map[string]any {
 	if mentions == nil {
 		mentions = []int64{}
 	}
+	body := m.body
+	if m.deletedAt != nil {
+		body = ""
+		mentions = []int64{}
+		files = []map[string]any{}
+		reactions = nil
+	}
 	out := map[string]any{
 		"id":         m.id,
 		"chat":       m.chatKey,
 		"author_id":  m.authorID,
-		"body":       m.body,
+		"body":       body,
 		"mentions":   mentions,
 		"created_at": store.IsoTime(m.createdAt),
 		"files":      files,
 	}
 	if m.replyTo != nil {
 		out["reply_to"] = *m.replyTo
+	}
+	if m.deletedAt != nil {
+		out["deleted"] = true
+	}
+	if len(reactions) > 0 {
+		out["reactions"] = reactions
 	}
 	return out
 }
@@ -991,8 +1026,8 @@ func scanMsgRow(sc scanner) (msgRow, error) {
 	var m msgRow
 	var rt sql.NullInt64
 	var mentionsRaw string
-	var crRaw any
-	if err := sc.Scan(&m.id, &m.chatKey, &m.authorID, &m.body, &rt, &mentionsRaw, &crRaw); err != nil {
+	var delRaw, crRaw any
+	if err := sc.Scan(&m.id, &m.chatKey, &m.authorID, &m.body, &rt, &mentionsRaw, &delRaw, &crRaw); err != nil {
 		return m, err
 	}
 	if rt.Valid {
@@ -1000,6 +1035,7 @@ func scanMsgRow(sc scanner) (msgRow, error) {
 		m.replyTo = &v
 	}
 	_ = json.Unmarshal([]byte(mentionsRaw), &m.mentions)
+	m.deletedAt = dbx.ParseTime(delRaw)
 	m.createdAt = dbx.ParseTime(crRaw)
 	return m, nil
 }
@@ -1062,4 +1098,492 @@ func toInt64Slice(v any) []int64 {
 		}
 	}
 	return out
+}
+
+func (s *Service) loadMessageByID(ctx context.Context, id int64) (msgRow, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, chat_key, author_id, body, reply_to_id, mentions, deleted_at, created_at
+		FROM messages WHERE id = ?
+	`, id)
+	return scanMsgRow(row)
+}
+
+func (s *Service) loadReactionsForMessages(ctx context.Context, msgIDs []int64) map[int64][]map[string]any {
+	out := map[int64][]map[string]any{}
+	if len(msgIDs) == 0 {
+		return out
+	}
+	ph, args := dbx.InInt64(msgIDs)
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT message_id, user_id, emoji
+		FROM message_reactions
+		WHERE message_id IN (%s)
+		ORDER BY created_at ASC, id ASC
+	`, ph), args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+
+	type rxGroup struct {
+		order []string
+		users map[string][]int64
+	}
+	byMsg := map[int64]*rxGroup{}
+	for rows.Next() {
+		var mid, uid int64
+		var em string
+		if rows.Scan(&mid, &uid, &em) != nil {
+			continue
+		}
+		g := byMsg[mid]
+		if g == nil {
+			g = &rxGroup{users: map[string][]int64{}}
+			byMsg[mid] = g
+		}
+		if _, exists := g.users[em]; !exists {
+			g.order = append(g.order, em)
+		}
+		g.users[em] = append(g.users[em], uid)
+	}
+	for mid, g := range byMsg {
+		list := make([]map[string]any, 0, len(g.order))
+		for _, em := range g.order {
+			list = append(list, map[string]any{
+				"emoji":    em,
+				"user_ids": g.users[em],
+			})
+		}
+		out[mid] = list
+	}
+	return out
+}
+
+func (s *Service) HandleReaction(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	if err := s.advanced.RequireFeature(r.Context(), u, "chat"); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	id, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	m, err := s.loadMessageByID(r.Context(), id)
+	if err != nil {
+		httpx.HandleErr(w, r, httpx.ErrNotFound("api.chat.message_not_found"))
+		return
+	}
+	members, err := s.membersForOrFail(r.Context(), u, m.chatKey)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if m.deletedAt != nil {
+		httpx.HandleErr(w, r, httpx.ErrValidation("emoji", "api.chat.message_deleted"))
+		return
+	}
+	input, err := httpx.DecodeMap(r)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+
+	rawEmoji, hasEmoji := input["emoji"]
+	if !hasEmoji || rawEmoji == nil {
+		err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(r.Context(), `DELETE FROM message_reactions WHERE message_id = ? AND user_id = ?`, m.id, u.ID)
+			return err
+		})
+	} else {
+		emojiStr, ok := rawEmoji.(string)
+		emojiStr = strings.TrimSpace(emojiStr)
+		if !ok || !isSingleValidEmoji(emojiStr) {
+			httpx.HandleErr(w, r, httpx.ErrValidation("emoji", "api.chat.reaction_invalid"))
+			return
+		}
+		nowStr := dbx.FormatDBTime(time.Now().UTC())
+		err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(r.Context(), `DELETE FROM message_reactions WHERE message_id = ? AND user_id = ?`, m.id, u.ID); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(r.Context(), `INSERT INTO message_reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)`, m.id, u.ID, emojiStr, nowStr)
+			return err
+		})
+	}
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+
+	filesByMsg, _ := s.attachments.ListForMessages(r.Context(), []int64{m.id}, u.ID)
+	reactionsByMsg := s.loadReactionsForMessages(r.Context(), []int64{m.id})
+	s.ws.NotifyChatMessage(members, m.chatKey, m.id)
+	httpx.Success(w, m.toJSON(filesByMsg[m.id], reactionsByMsg[m.id]))
+}
+
+func (s *Service) HandleHideMessage(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	id, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	m, err := s.loadMessageByID(r.Context(), id)
+	if err != nil {
+		httpx.HandleErr(w, r, httpx.ErrNotFound("api.chat.message_not_found"))
+		return
+	}
+	if _, err := s.membersForOrFail(r.Context(), u, m.chatKey); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	nowStr := dbx.FormatDBTime(time.Now().UTC())
+	_, err = s.db.ExecContext(r.Context(), s.db.InsertIgnore()+` INTO message_hidden (message_id, user_id, created_at) VALUES (?, ?, ?)`, m.id, u.ID, nowStr)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	s.ws.NotifyChatMessage([]int64{u.ID}, m.chatKey, m.id)
+	httpx.Success(w, nil)
+}
+
+func (s *Service) HandleDeleteMessage(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	id, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	m, err := s.loadMessageByID(r.Context(), id)
+	if err != nil {
+		httpx.HandleErr(w, r, httpx.ErrNotFound("api.chat.message_not_found"))
+		return
+	}
+	members, err := s.membersForOrFail(r.Context(), u, m.chatKey)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	kind, gid, ok := ParseKey(m.chatKey)
+	if !ok || kind != "group" {
+		httpx.HandleErr(w, r, httpx.ErrForbidden("api.chat.delete_forbidden"))
+		return
+	}
+	var createdBy int64
+	if s.db.QueryRowContext(r.Context(), `SELECT created_by FROM chat_groups WHERE id = ?`, gid).Scan(&createdBy) != nil {
+		httpx.HandleErr(w, r, httpx.ErrNotFound("api.chat.group_not_found"))
+		return
+	}
+	if !u.IsCEO() && createdBy != u.ID {
+		httpx.HandleErr(w, r, httpx.ErrForbidden("api.chat.delete_forbidden"))
+		return
+	}
+
+	if m.deletedAt == nil {
+		now := time.Now().UTC()
+		nowStr := dbx.FormatDBTime(now)
+		var diskPaths []string
+		err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(r.Context(), `UPDATE messages SET body = '', mentions = '[]', deleted_at = COALESCE(deleted_at, ?) WHERE id = ?`, nowStr, m.id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(r.Context(), `DELETE FROM message_reactions WHERE message_id = ?`, m.id); err != nil {
+				return err
+			}
+			dp, err := s.attachments.DeleteForMessageTx(r.Context(), tx, m.id)
+			diskPaths = dp
+			return err
+		})
+		if err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
+		s.attachments.RemoveDiskFiles(diskPaths)
+		m.deletedAt = &now
+		m.body = ""
+		m.mentions = []int64{}
+		s.ws.NotifyChatMessage(members, m.chatKey, m.id)
+	}
+	httpx.Success(w, m.toJSON(nil, nil))
+}
+
+func (s *Service) HandleShared(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	key := chi.URLParam(r, "key")
+	if _, err := s.membersForOrFail(r.Context(), u, key); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+
+	fromStr := strings.TrimSpace(r.URL.Query().Get("from"))
+	var fromID int64
+	if fromStr != "" {
+		parsed, err := strconv.ParseInt(fromStr, 10, 64)
+		if err != nil || parsed <= 0 {
+			httpx.Success(w, map[string]any{
+				"media": []any{},
+				"files": []any{},
+				"links": []any{},
+			})
+			return
+		}
+		fromID = parsed
+	}
+
+	q := `
+		SELECT id, chat_key, author_id, body, reply_to_id, mentions, deleted_at, created_at
+		FROM messages
+		WHERE chat_key = ? AND deleted_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = messages.id AND mh.user_id = ?)
+	`
+	args := []any{key, u.ID}
+	if fromID > 0 {
+		q += ` AND author_id = ?`
+		args = append(args, fromID)
+	}
+	q += ` ORDER BY id DESC`
+
+	rows, err := s.db.QueryContext(r.Context(), q, args...)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	var list []msgRow
+	var msgIDs []int64
+	for rows.Next() {
+		if m, err := scanMsgRow(rows); err == nil {
+			list = append(list, m)
+			msgIDs = append(msgIDs, m.id)
+		}
+	}
+	_ = rows.Close()
+
+	filesByMsg, _ := s.attachments.ListForMessages(r.Context(), msgIDs, u.ID)
+	media := []map[string]any{}
+	files := []map[string]any{}
+	links := []map[string]any{}
+
+	for _, m := range list {
+		createdAt := store.IsoTime(m.createdAt)
+		msgFiles := filesByMsg[m.id]
+		for i := len(msgFiles) - 1; i >= 0; i-- {
+			att := msgFiles[i]
+			if att["voice"] != nil {
+				continue
+			}
+			item := map[string]any{
+				"file":       att,
+				"message_id": m.id,
+				"author_id":  m.authorID,
+				"created_at": createdAt,
+			}
+			if isSharedImage(strVal(att["mime"]), strVal(att["name"])) {
+				media = append(media, item)
+			} else {
+				files = append(files, item)
+			}
+		}
+		for _, lk := range extractLinks(m.body) {
+			links = append(links, map[string]any{
+				"link":       lk.link,
+				"href":       lk.href,
+				"message_id": m.id,
+				"author_id":  m.authorID,
+				"created_at": createdAt,
+			})
+		}
+	}
+
+	httpx.Success(w, map[string]any{
+		"media": media,
+		"files": files,
+		"links": links,
+	})
+}
+
+func isSharedImage(mime, name string) bool {
+	m := strings.ToLower(strings.TrimSpace(mime))
+	if m == "image/png" || m == "image/jpeg" || m == "image/jpg" || m == "image/gif" || m == "image/webp" {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(name))
+	for _, ext := range []string{".png", ".jpg", ".jpeg", ".gif", ".webp"} {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+type chatLink struct {
+	link string
+	href string
+}
+
+var (
+	chatLinkRegex = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>"'«»]+`)
+	alphaNumRegex = regexp.MustCompile(`[a-zA-Z0-9]`)
+)
+
+func extractLinks(text string) []chatLink {
+	if text == "" {
+		return nil
+	}
+	matches := chatLinkRegex.FindAllString(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var out []chatLink
+	for _, raw := range matches {
+		link := raw
+		for len(link) > 0 {
+			rs := []rune(link)
+			last := rs[len(rs)-1]
+			if !strings.ContainsRune(".,;:!?؟،؛)]}", last) {
+				break
+			}
+			if last == ')' || last == ']' || last == '}' {
+				var open rune
+				switch last {
+				case ')':
+					open = '('
+				case ']':
+					open = '['
+				case '}':
+					open = '{'
+				}
+				if strings.Count(link, string(open)) >= strings.Count(link, string(last)) {
+					break
+				}
+			}
+			link = string(rs[:len(rs)-1])
+		}
+		low := strings.ToLower(link)
+		rest := link
+		switch {
+		case strings.HasPrefix(low, "https://"):
+			rest = link[len("https://"):]
+		case strings.HasPrefix(low, "http://"):
+			rest = link[len("http://"):]
+		case strings.HasPrefix(low, "www."):
+			rest = link[len("www."):]
+		}
+		if !alphaNumRegex.MatchString(rest) {
+			continue
+		}
+		href := link
+		if strings.HasPrefix(strings.ToLower(link), "www.") {
+			href = "https://" + link
+		}
+		out = append(out, chatLink{link: link, href: href})
+	}
+	return out
+}
+
+func isSingleValidEmoji(s string) bool {
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	runes := []rune(s)
+	if len(runes) > 16 || len(utf16.Encode(runes)) > 16 {
+		return false
+	}
+	hasEmojiVisual := false
+	graphemes := 0
+	prevZWJ := false
+	riRun := 0
+
+	for i, r := range runes {
+		if r == 0x200D {
+			if i == 0 || prevZWJ {
+				return false
+			}
+			prevZWJ = true
+			riRun = 0
+			continue
+		}
+		if r == 0xFE0F || r == 0xFE0E {
+			if i == 0 || prevZWJ {
+				return false
+			}
+			continue
+		}
+		if r == 0x20E3 {
+			if i == 0 || prevZWJ {
+				return false
+			}
+			hasEmojiVisual = true
+			continue
+		}
+		if r >= 0x1F3FB && r <= 0x1F3FF {
+			if i == 0 || prevZWJ {
+				return false
+			}
+			hasEmojiVisual = true
+			continue
+		}
+		if r >= 0xE0020 && r <= 0xE007F {
+			if i == 0 || prevZWJ {
+				return false
+			}
+			continue
+		}
+		if r >= 0x1F1E6 && r <= 0x1F1FF {
+			hasEmojiVisual = true
+			if prevZWJ || (riRun%2 == 1) {
+				riRun++
+			} else {
+				graphemes++
+				riRun = 1
+			}
+			prevZWJ = false
+			continue
+		}
+		riRun = 0
+		if r == '#' || r == '*' || (r >= '0' && r <= '9') {
+			nextIsKeycap := (i+1 < len(runes) && runes[i+1] == 0x20E3) ||
+				(i+2 < len(runes) && runes[i+1] == 0xFE0F && runes[i+2] == 0x20E3)
+			if !nextIsKeycap {
+				return false
+			}
+			if !prevZWJ {
+				graphemes++
+			}
+			prevZWJ = false
+			continue
+		}
+		if isEmojiPicto(r) {
+			hasEmojiVisual = true
+			if !prevZWJ {
+				graphemes++
+			}
+			prevZWJ = false
+			continue
+		}
+		return false
+	}
+	return hasEmojiVisual && !prevZWJ && graphemes == 1
+}
+
+func isEmojiPicto(r rune) bool {
+	switch {
+	case r >= 0x1F300 && r <= 0x1FAFF:
+		return true
+	case r >= 0x2600 && r <= 0x27BF:
+		return true
+	case r >= 0x2300 && r <= 0x23FF:
+		return true
+	case r >= 0x2B00 && r <= 0x2BFF:
+		return true
+	case r >= 0x2194 && r <= 0x21AA:
+		return true
+	case r >= 0x25AA && r <= 0x25FE:
+		return true
+	case r == 0x00A9 || r == 0x00AE || r == 0x203C || r == 0x2049 || r == 0x2122 || r == 0x2139 || r == 0x3030 || r == 0x303D || r == 0x3297 || r == 0x3299:
+		return true
+	default:
+		return false
+	}
 }

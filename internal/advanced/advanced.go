@@ -24,7 +24,7 @@ import (
 
 const HistoryKept = 300
 
-var FeatureKeys = []string{"chat", "group_chats", "voice_messages", "bugs", "reviews", "announcements", "requests", "github", "welcome"}
+var FeatureKeys = []string{"chat", "group_chats", "voice_messages", "gifs", "bugs", "reviews", "announcements", "requests", "github", "welcome"}
 var Priorities = []string{"high", "medium", "low"}
 var Severities = []string{"critical", "high", "medium", "low"}
 var Approvers = []string{"pm", "lead", "either"}

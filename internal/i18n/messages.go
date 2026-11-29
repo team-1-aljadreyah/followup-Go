@@ -194,6 +194,13 @@ var messages = map[string]pair{
 	"api.chat.group_name_max":         {"الاسم أطول من :max حرفاً.", "The name is longer than :max letters."},
 	"api.chat.group_members_invalid":  {"بعض من اخترتهم لا يمكن إضافتهم إلى مجموعة.", "Some of the people you picked can't be added to a group."},
 	"api.chat.group_members_min":      {"اختر شخصين آخرين على الأقل.", "Pick at least two other people."},
+	"api.chat.message_not_found":      {"لم يُعثر على الرسالة.", "Message not found."},
+	"api.chat.message_deleted":        {"لا يمكن التفاعل مع رسالة محذوفة.", "Can't react to a deleted message."},
+	"api.chat.delete_forbidden":       {"يحذف الرسالة للجميع مدير المجموعة فقط.", "Only the group manager can delete messages for everyone."},
+	"api.chat.reaction_invalid":       {"اختر رمزاً تعبيرياً واحداً صحيحاً.", "Choose a single valid emoji."},
+
+	"api.gifs.unavailable": {"الصور المتحركة غير متوفرة حالياً.", "GIFs aren't available right now."},
+	"api.gifs.invalid_id":  {"لم يُعثر على هذه الصورة المتحركة.", "This GIF wasn't found."},
 
 	"api.reports.forbidden": {"التقارير للإدارة ومديري المشاريع والمتابعة وقادة الفرق.", "Reports are for management, project managers, M&E and team leaders."},
 

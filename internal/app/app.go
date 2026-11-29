@@ -22,6 +22,7 @@ import (
 	"followapi/internal/chat"
 	"followapi/internal/config"
 	"followapi/internal/dbx"
+	"followapi/internal/gifs"
 	"followapi/internal/github"
 	"followapi/internal/httpx"
 	"followapi/internal/monitoring"
@@ -63,6 +64,7 @@ type App struct {
 	Reports       *reports.Service
 	Search        *search.Service
 	Github        *github.Service
+	Gifs          *gifs.Service
 	Admin         *admin.Service
 	Reminders     *reminders.Service
 }
@@ -90,6 +92,7 @@ func New(cfg config.Config, db *dbx.DB) *App {
 	repSvc := reports.New(db)
 	srchSvc := search.New(db)
 	ghSvc := github.New(db, cfg, notifSvc, advSvc)
+	gifSvc := gifs.New(cfg, advSvc, attSvc)
 	admSvc := admin.New(db, cfg, auditSvc, notifSvc, advSvc, pushSvc)
 	remSvc := reminders.New(db, notifSvc, advSvc, pushSvc)
 
@@ -127,6 +130,7 @@ func New(cfg config.Config, db *dbx.DB) *App {
 		Reports:       repSvc,
 		Search:        srchSvc,
 		Github:        ghSvc,
+		Gifs:          gifSvc,
 		Admin:         admSvc,
 		Reminders:     remSvc,
 	}
@@ -292,12 +296,17 @@ func (a *App) buildRouter() *chi.Mux {
 			p.Get("/bugs/{id:[0-9]+}/attachments", a.Attachments.HandleList("bug"))
 			p.Post("/bugs/{id:[0-9]+}/attachments", a.Attachments.HandleUpload("bug"))
 
-			// Project & Message attachments + delete
+			// Project & Message attachments + delete + GIF send
 			p.Get("/projects/{id:[0-9]+}/attachments", a.Attachments.HandleList("project"))
 			p.Post("/projects/{id:[0-9]+}/attachments", a.Attachments.HandleUpload("project"))
 			p.Get("/messages/{id:[0-9]+}/attachments", a.Attachments.HandleList("message"))
 			p.Post("/messages/{id:[0-9]+}/attachments", a.Attachments.HandleUpload("message"))
+			p.Post("/messages/{id:[0-9]+}/gif", a.Gifs.HandleSendMessageGif)
 			p.Delete("/attachments/{id:[0-9]+}", a.Attachments.HandleDelete)
+
+			// GIF search & trending
+			p.Get("/gifs/search", a.Gifs.HandleSearch)
+			p.Get("/gifs/trending", a.Gifs.HandleTrending)
 
 			// Announcements
 			p.Get("/announcements", a.Announcements.HandleIndex)
@@ -316,6 +325,10 @@ func (a *App) buildRouter() *chi.Mux {
 			p.Post("/chats/{key}/read", a.Chat.HandleMarkRead)
 			p.Patch("/chats/{key}", a.Chat.HandleUpdateGroup)
 			p.Post("/chats/{key}/leave", a.Chat.HandleLeaveGroup)
+			p.Get("/chats/{key}/shared", a.Chat.HandleShared)
+			p.Put("/messages/{id:[0-9]+}/reaction", a.Chat.HandleReaction)
+			p.Post("/messages/{id:[0-9]+}/hide", a.Chat.HandleHideMessage)
+			p.Delete("/messages/{id:[0-9]+}", a.Chat.HandleDeleteMessage)
 
 			// Notifications
 			p.Get("/notifications", a.Notifications.HandleIndex)

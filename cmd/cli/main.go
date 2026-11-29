@@ -280,7 +280,7 @@ func runDeploymentCheck(ctx context.Context, cfg config.Config, db *dbx.DB) int 
 		"app_settings", "advanced_settings", "projects", "project_members", "project_statuses",
 		"project_phases", "sprints", "tasks", "task_dependencies", "task_approvals", "bugs",
 		"attachments", "avatars", "announcements", "chat_groups", "direct_conversations",
-		"messages", "chat_reads", "notifications", "push_subscriptions", "performance_reviews",
+		"messages", "message_reactions", "message_hidden", "chat_reads", "notifications", "push_subscriptions", "performance_reviews",
 		"monitor_notes", "ratings", "celebrations", "trial_teams", "audit_logs",
 	}
 	missing := 0

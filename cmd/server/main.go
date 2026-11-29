@@ -29,6 +29,9 @@ func main() {
 			log.Fatalf("sqlite bootstrap failed: %v", err)
 		}
 	}
+	if err := db.EnsureChatExtensions(context.Background()); err != nil {
+		log.Fatalf("chat schema setup failed: %v", err)
+	}
 
 	application := app.New(cfg, db)
 	application.Push.StartWorker()

@@ -17,6 +17,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,10 @@ type testEnv struct {
 }
 
 func newTestEnv(t *testing.T) *testEnv {
+	return newTestEnvWith(t, nil)
+}
+
+func newTestEnvWith(t *testing.T, customize func(*config.Config)) *testEnv {
 	t.Helper()
 	cfg := config.Config{
 		AppName:              "FollowUP-Test",
@@ -57,6 +62,9 @@ func newTestEnv(t *testing.T) *testEnv {
 		GithubWebhookSecret:  "gh-secret-123",
 		RateLimitLoginPerMin: 1000,
 		RateLimitAPIPerMin:   5000,
+	}
+	if customize != nil {
+		customize(&cfg)
 	}
 	db, err := dbx.Open(cfg)
 	if err != nil {
@@ -1582,5 +1590,456 @@ func TestContractFixesParts1To3(t *testing.T) {
 	code2, r2, _ := e.req("GET", "/api/v1/reports/overview", ceoTok, nil)
 	if code1 != 200 || code2 != 200 || string(r1.Data) != string(r2.Data) {
 		t.Fatalf("expected deterministic reports overview ordering, got codes=%d/%d", code1, code2)
+	}
+}
+
+func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
+	pw := "Password#1234"
+
+	// Part A: Without GIF_API_KEY, endpoints return 503 GIFS_UNAVAILABLE cleanly
+	eNoKey := newTestEnv(t)
+	eNoKey.seedUser("U1", "u1@example.com", "employee", pw, nil, nil)
+	u1TokNoKey := eNoKey.login("u1@example.com", pw)
+	code, noKeyErr, _ := eNoKey.req("GET", "/api/v1/gifs/trending", u1TokNoKey, nil)
+	if code != 503 || noKeyErr.Code != "GIFS_UNAVAILABLE" {
+		t.Fatalf("expected 503 GIFS_UNAVAILABLE without GIF_API_KEY, got code=%d errCode=%q", code, noKeyErr.Code)
+	}
+
+	// Minimal valid 1x1 GIF89a payload
+	validGif := []byte{
+		'G', 'I', 'F', '8', '9', 'a', 1, 0, 1, 0, 0x80, 0, 0,
+		0, 0, 0, 255, 255, 255, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b,
+	}
+	var mockSrvURL string
+	var sawSearchLangAr, sawRatingG bool
+	gifDown := false
+	mockGiphy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gifDown {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.URL.Path == "/files/g2.gif" {
+			w.Header().Set("Content-Type", "image/gif")
+			_, _ = w.Write(validGif)
+			return
+		}
+		if r.URL.Query().Get("api_key") != "giphy-test-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/trending":
+			if r.URL.Query().Get("rating") == "g" {
+				sawRatingG = true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id":    "g1",
+					"title": "Clapping",
+					"images": map[string]any{
+						"fixed_width_small": map[string]any{"url": mockSrvURL + "/files/g1-small.gif", "width": "100", "height": "80"},
+					},
+				}},
+				"pagination": map[string]any{"total_count": 5, "count": 1, "offset": 0},
+			})
+		case "/search":
+			if r.URL.Query().Get("rating") == "g" {
+				sawRatingG = true
+			}
+			if r.URL.Query().Get("lang") == "ar" {
+				sawSearchLangAr = true
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id":    "g2",
+					"title": "Bravo",
+					"images": map[string]any{
+						"fixed_width_small": map[string]any{"url": mockSrvURL + "/files/g2-small.gif", "width": "120", "height": "90"},
+					},
+				}},
+				"pagination": map[string]any{"total_count": 2, "count": 1, "offset": 1},
+			})
+		case "/g2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"id":    "g2",
+					"title": "Bravo!",
+					"images": map[string]any{
+						"downsized": map[string]any{"url": mockSrvURL + "/files/g2.gif", "size": strconv.Itoa(len(validGif))},
+					},
+				},
+			})
+		case "/missing_gif":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockGiphy.Close()
+	mockSrvURL = mockGiphy.URL
+
+	e := newTestEnvWith(t, func(cfg *config.Config) {
+		cfg.GifAPIKey = "giphy-test-key"
+		cfg.GifAPIBase = mockGiphy.URL
+	})
+	ceoID := e.seedUser("CEO", "ceo@example.com", "ceo", pw, nil, nil)
+	_ = e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
+	emp1ID := e.seedUser("Emp1", "emp1@example.com", "employee", pw, nil, nil)
+	emp2ID := e.seedUser("Emp2", "emp2@example.com", "employee", pw, nil, nil)
+	_ = e.seedUser("Outsider", "out@example.com", "employee", pw, nil, nil)
+
+	ceoTok := e.login("ceo@example.com", pw)
+	pmTok := e.login("pm@example.com", pw)
+	emp1Tok := e.login("emp1@example.com", pw)
+	emp2Tok := e.login("emp2@example.com", pw)
+	outTok := e.login("out@example.com", pw)
+
+	// Create group (pm manages, emp1 + emp2 + ceo members) and direct chat (emp1 + emp2)
+	code, grpResp, raw := e.req("POST", "/api/v1/chats/groups", pmTok, map[string]any{
+		"name":       "Chat Features Group",
+		"member_ids": []int64{emp1ID, emp2ID, ceoID},
+	})
+	if code != 201 {
+		t.Fatalf("create group failed (%d): %s", code, string(raw))
+	}
+	var grp map[string]any
+	_ = json.Unmarshal(grpResp.Data, &grp)
+	gkey := grp["key"].(string)
+
+	code, dirResp, _ := e.req("POST", "/api/v1/chats/direct", emp1Tok, map[string]any{"user_id": emp2ID})
+	var dir map[string]any
+	_ = json.Unmarshal(dirResp.Data, &dir)
+	dkey := dir["key"].(string)
+
+	// Seed messages in group:
+	// m1: emp1 sends link message (also for hide/delete/shared test)
+	// m2: emp2 sends message with file (png), voice audio, and link punctuation edge cases
+	// m3: emp1 sends empty message for GIF send & delete-for-everyone
+	code, m1Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp1Tok, map[string]any{
+		"body": "Check https://example.com/Go_(language). and www.follow.dev/path،",
+	})
+	if code != 201 {
+		t.Fatalf("send m1 failed: %d", code)
+	}
+	var m1 map[string]any
+	_ = json.Unmarshal(m1Resp.Data, &m1)
+	_ = m1["id"]
+
+	code, m2Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp2Tok, map[string]any{
+		"body": "Second message https://docs.example.org/spec",
+	})
+	var m2 map[string]any
+	_ = json.Unmarshal(m2Resp.Data, &m2)
+	m2ID := int64(m2["id"].(float64))
+
+	code, m3Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp1Tok, map[string]any{
+		"body": "Message to react and delete",
+	})
+	var m3 map[string]any
+	_ = json.Unmarshal(m3Resp.Data, &m3)
+	m3ID := int64(m3["id"].(float64))
+
+	code, dmResp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", dkey), emp1Tok, map[string]any{
+		"body": "Direct msg",
+	})
+	var dm map[string]any
+	_ = json.Unmarshal(dmResp.Data, &dm)
+	dmID := int64(dm["id"].(float64))
+
+	// Upload PNG + PDF + Voice on m2 / m3
+	uploadBytes := func(tok string, mid int64, fieldFile, fname string, data []byte, voiceJSON string) string {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if voiceJSON != "" {
+			_ = mw.WriteField("voice", voiceJSON)
+		}
+		fw, _ := mw.CreateFormFile(fieldFile, fname)
+		_, _ = fw.Write(data)
+		_ = mw.Close()
+		req, _ := http.NewRequest("POST", fmt.Sprintf("%s/api/v1/messages/%d/attachments", e.srv.URL, mid), &buf)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		res, err := http.DefaultClient.Do(req)
+		if err != nil || res.StatusCode != 201 {
+			b, _ := io.ReadAll(res.Body)
+			t.Fatalf("upload %s failed (%d): %s", fname, res.StatusCode, string(b))
+		}
+		var env apiResp
+		_ = json.NewDecoder(res.Body).Decode(&env)
+		res.Body.Close()
+		var obj map[string]any
+		_ = json.Unmarshal(env.Data, &obj)
+		return obj["url"].(string)
+	}
+
+	var pngBuf bytes.Buffer
+	im := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	im.Set(0, 0, color.RGBA{R: 255, A: 255})
+	_ = png.Encode(&pngBuf, im)
+	uploadBytes(emp2Tok, m2ID, "file", "shot.png", pngBuf.Bytes(), "")
+	uploadBytes(emp2Tok, m2ID, "file", "spec.pdf", []byte("%PDF-1.4\n..."), "")
+
+	// Upload voice on its own message so m2 stays with png+pdf and mVoice has voice (must NOT appear in shared!)
+	_, mvResp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp2Tok, map[string]any{"body": ""})
+	var mv map[string]any
+	_ = json.Unmarshal(mvResp.Data, &mv)
+	mvID := int64(mv["id"].(float64))
+	peaks := make([]int, 48)
+	peaksBytes, _ := json.Marshal(map[string]any{"duration_s": 5.2, "peaks": peaks})
+	uploadBytes(emp2Tok, mvID, "file", "voice.ogg", []byte("OggS\x00\x02audio"), string(peaksBytes))
+
+	// 1. Reactions
+	// Connect emp1 WebSocket to confirm live chat_message on reaction + delete
+	emp1WS, wsErr := wsDialAndAuth(t, e.srv.URL, emp1Tok)
+	if wsErr != nil {
+		t.Fatalf("ws dial failed: %v", wsErr)
+	}
+	defer emp1WS.Close()
+
+	// Invalid emoji cases -> 422 on emoji
+	for _, bad := range []string{"", "hi", "12", "👍👍", "🇺🇸🇬🇧", strings.Repeat("👍", 9)} {
+		code, rErr, _ := e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp1Tok, map[string]any{"emoji": bad})
+		if code != 422 || rErr.Errors["emoji"] == nil {
+			t.Fatalf("expected 422 on emoji %q, got code=%d errs=%v", bad, code, rErr.Errors)
+		}
+	}
+	// Non-member -> 404
+	code, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), outTok, map[string]any{"emoji": "👍"})
+	if code != 404 {
+		t.Fatalf("expected 404 reaction from non-member, got %d", code)
+	}
+
+	// emp1 -> 👍, pm -> 👍, emp2 -> ❤️ ; then emp1 replaces 👍 with 👨‍👩‍👧‍👦 (pm's 👍 stays older than ❤️!)
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp1Tok, map[string]any{"emoji": "👍"})
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), pmTok, map[string]any{"emoji": "👍"})
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp2Tok, map[string]any{"emoji": "❤️"})
+	code, rxResp, raw := e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp1Tok, map[string]any{"emoji": "👨‍👩‍👧‍👦"})
+	if code != 200 {
+		t.Fatalf("reaction ZWJ replace failed (%d): %s", code, string(raw))
+	}
+	var rxMsg map[string]any
+	_ = json.Unmarshal(rxResp.Data, &rxMsg)
+	rxList, _ := rxMsg["reactions"].([]any)
+	if len(rxList) != 3 || rxList[0].(map[string]any)["emoji"] != "👍" || rxList[1].(map[string]any)["emoji"] != "❤️" || rxList[2].(map[string]any)["emoji"] != "👨‍👩‍👧‍👦" {
+		t.Fatalf("expected 3 reactions ordered oldest-first [👍, ❤️, 👨‍👩‍👧‍👦], got %v", rxList)
+	}
+	if _, ok := readWSEventsUntil(t, emp1WS, time.Second, func(ev map[string]any) bool {
+		return ev["type"] == "chat_message" && ev["chat"] == gkey
+	}); !ok {
+		t.Fatalf("expected WS chat_message on reaction")
+	}
+
+	// Ensure reactions NEVER create notifications
+	var rxNotif int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE chat_key = ?`, gkey).Scan(&rxNotif)
+	if rxNotif != 0 {
+		t.Fatalf("expected 0 notifications for reactions, got %d", rxNotif)
+	}
+
+	// Remove reaction with emoji: null; when all removed -> reactions omitted!
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp1Tok, map[string]any{"emoji": nil})
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp2Tok, map[string]any{"emoji": nil})
+	_, clrResp, _ := e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), pmTok, map[string]any{"emoji": nil})
+	var clrMsg map[string]any
+	_ = json.Unmarshal(clrResp.Data, &clrMsg)
+	if _, hasRx := clrMsg["reactions"]; hasRx {
+		t.Fatalf("expected reactions key omitted when empty, got %v", clrMsg["reactions"])
+	}
+
+	// 2. GIF search, trending & send
+	// Arabic trending/search passes lang=ar & rating=g
+	code, trResp, raw := e.req("GET", "/api/v1/gifs/trending?limit=1", emp1Tok, nil)
+	if code != 200 {
+		t.Fatalf("GET /gifs/trending failed (%d): %s", code, string(raw))
+	}
+	var trObj map[string]any
+	_ = json.Unmarshal(trResp.Data, &trObj)
+	if trObj["next"] != "1" || len(trObj["items"].([]any)) != 1 || !sawRatingG {
+		t.Fatalf("unexpected trending response (%v), sawRatingG=%v", trObj, sawRatingG)
+	}
+
+	code, srResp, _ := e.req("GET", "/api/v1/gifs/search?q=clap&limit=24&pos=1", emp1Tok, nil)
+	var srObj map[string]any
+	_ = json.Unmarshal(srResp.Data, &srObj)
+	if code != 200 || srObj["next"] != nil || !sawSearchLangAr {
+		t.Fatalf("unexpected search response (%v), sawLangAr=%v", srObj, sawSearchLangAr)
+	}
+
+	// Non-author cannot attach GIF (403); non-member -> 404; invalid gif_id -> 422 on gif_id
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), emp2Tok, map[string]any{"gif_id": "g2"})
+	if code != 403 {
+		t.Fatalf("expected 403 sending gif to another user's message, got %d", code)
+	}
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), outTok, map[string]any{"gif_id": "g2"})
+	if code != 404 {
+		t.Fatalf("expected 404 sending gif as non-member, got %d", code)
+	}
+	code, badGifErr, _ := e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), emp1Tok, map[string]any{"gif_id": "missing_gif"})
+	if code != 422 || badGifErr.Errors["gif_id"] == nil {
+		t.Fatalf("expected 422 on gif_id for missing_gif, got code=%d errs=%v", code, badGifErr.Errors)
+	}
+
+	// Valid GIF send saves attachment locally & returns attachment JSON
+	code, sgResp, raw := e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), emp1Tok, map[string]any{"gif_id": "g2"})
+	if code != 201 {
+		t.Fatalf("POST /messages/%d/gif failed (%d): %s", m3ID, code, string(raw))
+	}
+	var sgAtt map[string]any
+	_ = json.Unmarshal(sgResp.Data, &sgAtt)
+	gifDLURL := sgAtt["url"].(string)
+	if sgAtt["mime"] != "image/gif" || !strings.HasSuffix(sgAtt["name"].(string), ".gif") {
+		t.Fatalf("unexpected gif attachment object: %v", sgAtt)
+	}
+
+	// Disable GIFs feature switch -> non-CEO 403 FEATURE_OFF, CEO still works!
+	_, advGet, _ := e.req("GET", "/api/v1/admin/advanced", ceoTok, nil)
+	var advData map[string]any
+	_ = json.Unmarshal(advGet.Data, &advData)
+	rules := advData["rules"].(map[string]any)
+	feats := rules["features"].(map[string]any)
+	feats["gifs"] = false
+	_, _, _ = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+	code, gOffErr, _ := e.req("GET", "/api/v1/gifs/trending", emp1Tok, nil)
+	if code != 403 || gOffErr.Code != "FEATURE_OFF" {
+		t.Fatalf("expected 403 FEATURE_OFF when features.gifs=false, got code=%d errCode=%q", code, gOffErr.Code)
+	}
+	code, _, _ = e.req("GET", "/api/v1/gifs/trending", ceoTok, nil)
+	if code != 200 {
+		t.Fatalf("expected CEO exempt from features.gifs=false, got %d", code)
+	}
+	feats["gifs"] = true
+	_, _, _ = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+
+	// Downstream GIF API outage -> 503 GIFS_UNAVAILABLE
+	gifDown = true
+	code, downErr, _ := e.req("GET", "/api/v1/gifs/search?q=test", emp1Tok, nil)
+	if code != 503 || downErr.Code != "GIFS_UNAVAILABLE" {
+		t.Fatalf("expected 503 GIFS_UNAVAILABLE when upstream fails, got code=%d err=%q", code, downErr.Code)
+	}
+	gifDown = false
+
+	// 3. Shared endpoint BEFORE hide/delete checks media (shot.png + Bravo!.gif), files (spec.pdf), links, excluding voice!
+	code, shResp, raw := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/shared", gkey), emp1Tok, nil)
+	if code != 200 {
+		t.Fatalf("GET /shared failed (%d): %s", code, string(raw))
+	}
+	var sh map[string]any
+	_ = json.Unmarshal(shResp.Data, &sh)
+	shMedia := sh["media"].([]any)
+	shFiles := sh["files"].([]any)
+	shLinks := sh["links"].([]any)
+	if len(shMedia) != 2 || len(shFiles) != 1 || len(shLinks) != 3 {
+		t.Fatalf("expected 2 media, 1 file, 3 links (and 0 voice), got media=%d files=%d links=%d (%s)", len(shMedia), len(shFiles), len(shLinks), string(raw))
+	}
+	// Check link punctuation & www normalization on m1 (oldest of the 3 links, so index 2 in newest-first)
+	lWWW := shLinks[2].(map[string]any)
+	lParen := shLinks[1].(map[string]any)
+	if lWWW["link"] != "www.follow.dev/path" || lWWW["href"] != "https://www.follow.dev/path" {
+		t.Fatalf("expected www normalization stripping Arabic comma, got %v", lWWW)
+	}
+	if lParen["link"] != "https://example.com/Go_(language)" {
+		t.Fatalf("expected balanced parens preserved & trailing dot stripped, got %v", lParen)
+	}
+	// `?from=emp1ID` filters to emp1's shared items only
+	code, shFromResp, _ := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/shared?from=%d", gkey, emp1ID), emp1Tok, nil)
+	var shFrom map[string]any
+	_ = json.Unmarshal(shFromResp.Data, &shFrom)
+	if code != 200 || len(shFrom["files"].([]any)) != 0 || len(shFrom["media"].([]any)) != 1 {
+		t.Fatalf("expected filtered shared from emp1 to have 1 media and 0 files, got %v", shFrom)
+	}
+
+	// 4. Delete for me (`POST /messages/{id}/hide`)
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/hide", m2ID), outTok, nil)
+	if code != 404 {
+		t.Fatalf("expected 404 hide for non-member, got %d", code)
+	}
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/hide", m2ID), emp1Tok, nil)
+	if code != 200 {
+		t.Fatalf("hide m2 failed: %d", code)
+	}
+	// emp1 no longer sees m2 in messages or shared; emp2 still does!
+	_, msgs1Resp, _ := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp1Tok, nil)
+	var msgs1 []map[string]any
+	_ = json.Unmarshal(msgs1Resp.Data, &msgs1)
+	for _, m := range msgs1 {
+		if int64(m["id"].(float64)) == m2ID {
+			t.Fatalf("expected hidden m2 absent from emp1's messages")
+		}
+	}
+	_, msgs2Resp, _ := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp2Tok, nil)
+	var msgs2 []map[string]any
+	_ = json.Unmarshal(msgs2Resp.Data, &msgs2)
+	foundM2ForEmp2 := false
+	for _, m := range msgs2 {
+		if int64(m["id"].(float64)) == m2ID {
+			foundM2ForEmp2 = true
+		}
+	}
+	if !foundM2ForEmp2 {
+		t.Fatalf("expected m2 still visible to emp2 after emp1 hid it")
+	}
+	_, shAfterHideResp, _ := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/shared", gkey), emp1Tok, nil)
+	var shAfterHide map[string]any
+	_ = json.Unmarshal(shAfterHideResp.Data, &shAfterHide)
+	if len(shAfterHide["files"].([]any)) != 0 {
+		t.Fatalf("expected m2's pdf excluded from emp1's /shared after hide, got %v", shAfterHide["files"])
+	}
+
+	// Hide mvID (latest) too -> emp1's last_message in /chats becomes m3 (and unread drops!)
+	_, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/hide", mvID), emp1Tok, nil)
+	_, convResp, _ := e.req("GET", "/api/v1/chats", emp1Tok, nil)
+	var convs []map[string]any
+	_ = json.Unmarshal(convResp.Data, &convs)
+	for _, c := range convs {
+		if c["key"] == gkey {
+			lm := c["last_message"].(map[string]any)
+			if int64(lm["id"].(float64)) != m3ID || int(c["unread"].(float64)) != 0 {
+				t.Fatalf("expected gkey last_message=m3 (%d) & unread=0 for emp1 after hiding m2+mv, got lm=%v unread=%v", m3ID, lm["id"], c["unread"])
+			}
+		}
+	}
+
+	// 5. Delete for everyone (`DELETE /messages/{id}`)
+	// React to m3 again so we confirm reactions are cleared too
+	_, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp2Tok, map[string]any{"emoji": "❤️"})
+
+	// Non-group (direct) -> 403; regular member or outsider -> 403 / 404
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", dmID), emp1Tok, nil)
+	if code != 403 {
+		t.Fatalf("expected 403 deleting direct message for everyone, got %d", code)
+	}
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", m3ID), emp1Tok, nil)
+	if code != 403 {
+		t.Fatalf("expected 403 deleting group message by non-manager, got %d", code)
+	}
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", m3ID), outTok, nil)
+	if code != 404 {
+		t.Fatalf("expected 404 deleting group message by non-member, got %d", code)
+	}
+
+	// Group manager (or CEO in group) deletes m3 -> returns deleted: true, body: "", files cleared, reaction cleared, file on disk gone!
+	code, delResp, raw := e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", m3ID), pmTok, nil)
+	if code != 200 {
+		t.Fatalf("DELETE /messages/%d failed (%d): %s", m3ID, code, string(raw))
+	}
+	var delMsg map[string]any
+	_ = json.Unmarshal(delResp.Data, &delMsg)
+	if delMsg["deleted"] != true || delMsg["body"] != "" || len(delMsg["files"].([]any)) != 0 || delMsg["reactions"] != nil {
+		t.Fatalf("unexpected deleted message payload: %v", delMsg)
+	}
+	// Repeating delete is idempotent
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/messages/%d", m3ID), ceoTok, nil)
+	if code != 200 {
+		t.Fatalf("idempotent second DELETE failed: %d", code)
+	}
+	// Stored attachment URL now 404s AND reacting to deleted message returns 422!
+	dlAfterDel, dlErr := http.Get(gifDLURL)
+	if dlErr != nil || dlAfterDel.StatusCode != 404 {
+		t.Fatalf("expected deleted message GIF attachment to return 404, got err=%v code=%v", dlErr, dlAfterDel)
+	}
+	dlAfterDel.Body.Close()
+	code, rxDelErr, _ := e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp2Tok, map[string]any{"emoji": "👍"})
+	if code != 422 {
+		t.Fatalf("expected 422 reacting to deleted message, got %d (%v)", code, rxDelErr)
 	}
 }

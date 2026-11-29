@@ -870,3 +870,42 @@ paths:
       tags: [Trials]
       parameters: [{ $ref: '#/components/parameters/IdParam' }]
       responses: { '200': { description: Deleted } }
+  /chats/{key}/shared:
+    get:
+      tags: [Chat]
+      summary: Shared media, files and links in a chat (excluding voice, deleted and hidden messages)
+      responses: { '200': { description: '{ media, files, links }' }, '404': { description: Not a member } }
+  /messages/{id}/reaction:
+    put:
+      tags: [Chat]
+      summary: Set or clear emoji reaction on a message
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses: { '200': { description: Message }, '404': { description: Not a member }, '422': { description: Invalid emoji or deleted message } }
+  /messages/{id}/hide:
+    post:
+      tags: [Chat]
+      summary: Hide a message for the current user (delete for me)
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses: { '200': { description: Hidden }, '404': { description: Not a member } }
+  /messages/{id}:
+    delete:
+      tags: [Chat]
+      summary: Soft-delete a group message for everyone (group manager or CEO member)
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses: { '200': { description: Message }, '403': { description: Forbidden }, '404': { description: Not a member } }
+  /messages/{id}/gif:
+    post:
+      tags: [Chat, Attachments]
+      summary: Download a GIF by provider id and attach it to a chat message
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses: { '201': { description: Attachment }, '403': { description: Forbidden / FEATURE_OFF }, '404': { description: Not found }, '422': { description: Invalid gif_id }, '503': { description: GIFS_UNAVAILABLE } }
+  /gifs/search:
+    get:
+      tags: [Chat]
+      summary: Search safe GIFs through server proxy
+      responses: { '200': { description: '{ items, next? }' }, '403': { description: FEATURE_OFF }, '503': { description: GIFS_UNAVAILABLE } }
+  /gifs/trending:
+    get:
+      tags: [Chat]
+      summary: List trending safe GIFs through server proxy
+      responses: { '200': { description: '{ items, next? }' }, '403': { description: FEATURE_OFF }, '503': { description: GIFS_UNAVAILABLE } }
