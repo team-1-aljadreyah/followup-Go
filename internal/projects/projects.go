@@ -538,6 +538,60 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 	httpx.Success(w, updated.ToJSON())
 }
 
+func (s *Service) HandleEnd(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	id, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	p, err := access.ProjectForOrFail(r.Context(), s.db, u, id)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if p.PMID != u.ID && !u.IsCEO() && u.Role != "monitor" {
+		httpx.HandleErr(w, r, httpx.ErrForbidden("api.projects.end_forbidden"))
+		return
+	}
+	if p.State == "done" {
+		httpx.HandleErr(w, r, httpx.ErrConflict("api.projects.already_done"))
+		return
+	}
+	body, err := httpx.DecodeMap(r)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	var note *string
+	if n := strings.TrimSpace(strVal(body["note"])); n != "" {
+		if support.RuneLen(n) > 300 {
+			httpx.HandleErr(w, r, httpx.ErrValidation("note", "api.projects.note_max"))
+			return
+		}
+		note = &n
+	}
+
+	nowStr := dbx.FormatDBTime(time.Now().UTC())
+	err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(r.Context(), `UPDATE projects SET state = 'done', updated_at = ? WHERE id = ?`, nowStr, p.ID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(r.Context(), `INSERT INTO project_events (project_id, actor_id, kind, `+"`from`"+`, `+"`to`"+`, note, at) VALUES (?, ?, 'state', ?, 'done', ?, ?)`,
+			p.ID, u.ID, p.State, note, nowStr)
+		return err
+	})
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+
+	access.InvalidateProjectsCache()
+	updated, _ := access.LoadProject(r.Context(), s.db, id)
+	httpx.Success(w, updated.ToJSON())
+}
+
 func (s *Service) HandleSaveStatuses(w http.ResponseWriter, r *http.Request) {
 	u := httpx.UserFrom(r.Context())
 	id, err := httpx.URLInt64(r, "id")
@@ -1369,7 +1423,7 @@ func (s *Service) checkFields(ctx context.Context, fields map[string]any, curren
 		var role string
 		var active int
 		err := s.db.QueryRowContext(ctx, `SELECT role, active FROM users WHERE id = ?`, pmID).Scan(&role, &active)
-		if err != nil || active == 0 || role != "pm" {
+		if err != nil || active == 0 || (role != "pm" && role != "lead") {
 			return httpx.ErrValidation("pm_id", "api.projects.pm_invalid")
 		}
 	}

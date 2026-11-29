@@ -281,7 +281,7 @@ func (s *Service) HandleSavePreferences(w http.ResponseWriter, r *http.Request) 
 	}
 	clean := map[string]bool{}
 	for kind, rawVal := range input {
-		if !store.UserHasRole(kind, advanced.NotificationKinds) {
+		if kind != "chat_message" && !store.UserHasRole(kind, advanced.NotificationKinds) {
 			httpx.HandleErr(w, r, httpx.ErrValidation("prefs", "api.notifications.unknown_kind"))
 			return
 		}

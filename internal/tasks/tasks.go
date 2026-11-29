@@ -900,7 +900,7 @@ func (s *Service) HandleComments(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
-	rows, err := s.db.QueryContext(r.Context(), `SELECT id, task_id, author_id, body, created_at FROM task_comments WHERE task_id = ? ORDER BY id ASC`, id)
+	rows, err := s.db.QueryContext(r.Context(), `SELECT id, task_id, author_id, body, mentions, created_at FROM task_comments WHERE task_id = ? ORDER BY id ASC`, id)
 	if err != nil {
 		httpx.HandleErr(w, r, err)
 		return
@@ -910,15 +910,23 @@ func (s *Service) HandleComments(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var cid, tid, aid int64
 		var body string
+		var mentionsRaw sql.NullString
 		var createdRaw any
-		if rows.Scan(&cid, &tid, &aid, &body, &createdRaw) == nil {
-			out = append(out, map[string]any{
+		if rows.Scan(&cid, &tid, &aid, &body, &mentionsRaw, &createdRaw) == nil {
+			item := map[string]any{
 				"id":         cid,
 				"task_id":    tid,
 				"author_id":  aid,
 				"body":       body,
 				"created_at": store.IsoTime(dbx.ParseTime(createdRaw)),
-			})
+			}
+			if mentionsRaw.Valid && strings.TrimSpace(mentionsRaw.String) != "" {
+				var mentions []int64
+				if json.Unmarshal([]byte(mentionsRaw.String), &mentions) == nil && len(mentions) > 0 {
+					item["mentions"] = mentions
+				}
+			}
+			out = append(out, item)
 		}
 	}
 	httpx.Success(w, out)
@@ -955,6 +963,22 @@ func (s *Service) HandleAddComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var mentions []int64
+	if rawMentions := toInt64Slice(body["mentions"]); len(rawMentions) > 0 {
+		seen := map[int64]bool{}
+		for _, mid := range rawMentions {
+			if mid != u.ID && p.IsMember(mid) && !seen[mid] {
+				seen[mid] = true
+				mentions = append(mentions, mid)
+			}
+		}
+	}
+	var mentionsArg any
+	if len(mentions) > 0 {
+		b, _ := json.Marshal(mentions)
+		mentionsArg = string(b)
+	}
+
 	nowStr := dbx.FormatDBTime(time.Now().UTC())
 	var commentID int64
 	var priorAuthors []int64
@@ -969,8 +993,8 @@ func (s *Service) HandleAddComment(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = rows.Close()
 		}
-		res, err := tx.ExecContext(r.Context(), `INSERT INTO task_comments (task_id, author_id, body, created_at) VALUES (?, ?, ?, ?)`,
-			t.id, u.ID, text, nowStr)
+		res, err := tx.ExecContext(r.Context(), `INSERT INTO task_comments (task_id, author_id, body, mentions, created_at) VALUES (?, ?, ?, ?, ?)`,
+			t.id, u.ID, text, mentionsArg, nowStr)
 		if err != nil {
 			return err
 		}
@@ -984,26 +1008,50 @@ func (s *Service) HandleAddComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var recips []int64
-	if t.assigneeID != nil {
-		recips = append(recips, *t.assigneeID)
-	}
-	recips = append(recips, p.PMID)
-	recips = append(recips, priorAuthors...)
 	cd := notifications.AboutTask(t.code, t.title, p.Name, p.NameEn)
 	cd["note"] = support.TruncateRunes(text, 120)
+	if len(mentions) > 0 {
+		s.notifications.Notify(r.Context(), mentions, "task_mention", notifications.About{
+			ActorID: &u.ID, ProjectID: &p.ID, TaskID: &t.id, Data: cd,
+		})
+	}
+
+	mentioned := map[int64]bool{}
+	for _, mid := range mentions {
+		mentioned[mid] = true
+	}
+	var rawRecips []int64
+	if t.createdBy != nil {
+		rawRecips = append(rawRecips, *t.createdBy)
+	}
+	if t.assigneeID != nil {
+		rawRecips = append(rawRecips, *t.assigneeID)
+	}
+	rawRecips = append(rawRecips, p.MemberIDs...)
+	rawRecips = append(rawRecips, p.PMID)
+	rawRecips = append(rawRecips, priorAuthors...)
+	var recips []int64
+	for _, rid := range uniqueInt64(rawRecips) {
+		if rid != u.ID && !mentioned[rid] {
+			recips = append(recips, rid)
+		}
+	}
 	s.notifications.Notify(r.Context(), recips, "task_comment", notifications.About{
 		ActorID: &u.ID, ProjectID: &p.ID, TaskID: &t.id, Data: cd,
 	})
 
 	createdAt := dbx.ParseTimeString(nowStr)
-	httpx.Success(w, map[string]any{
+	resp := map[string]any{
 		"id":         commentID,
 		"task_id":    t.id,
 		"author_id":  u.ID,
 		"body":       text,
 		"created_at": store.IsoTime(createdAt),
-	}, http.StatusCreated)
+	}
+	if len(mentions) > 0 {
+		resp["mentions"] = mentions
+	}
+	httpx.Success(w, resp, http.StatusCreated)
 }
 
 func (s *Service) HandleHistory(w http.ResponseWriter, r *http.Request) {

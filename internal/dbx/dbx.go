@@ -66,7 +66,15 @@ func (d *DB) IsSQLite() bool {
 	return d.Driver == "sqlite"
 }
 
-// EnsureChatExtensions idempotently ensures chat reaction, hide, and soft-delete schema elements exist on MySQL/SQLite.
+func isDuplicateColErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate column") || strings.Contains(msg, "already exists")
+}
+
+// EnsureChatExtensions idempotently ensures chat reaction, hide, mute, soft-delete, and task comment mention schema elements exist on MySQL/SQLite.
 func (d *DB) EnsureChatExtensions(ctx context.Context) error {
 	var dummy any
 	err := d.QueryRowContext(ctx, `SELECT deleted_at FROM messages LIMIT 1`).Scan(&dummy)
@@ -77,63 +85,94 @@ func (d *DB) EnsureChatExtensions(ctx context.Context) error {
 			if d.IsSQLite() {
 				ddl = `ALTER TABLE messages ADD COLUMN deleted_at TEXT`
 			}
-			if _, aerr := d.ExecContext(ctx, ddl); aerr != nil {
+			if _, aerr := d.ExecContext(ctx, ddl); aerr != nil && !isDuplicateColErr(aerr) {
 				return fmt.Errorf("add messages.deleted_at: %w", aerr)
 			}
 		}
 	}
 
-	if d.IsSQLite() {
-		_, err = d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS message_reactions (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-			emoji TEXT NOT NULL,
-			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			UNIQUE(message_id, user_id)
-		)`)
-		if err != nil {
-			return fmt.Errorf("create sqlite message_reactions: %w", err)
+	err = d.QueryRowContext(ctx, `SELECT mentions FROM task_comments LIMIT 1`).Scan(&dummy)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "unknown column") || strings.Contains(msg, "no such column") {
+			if _, aerr := d.ExecContext(ctx, `ALTER TABLE task_comments ADD COLUMN mentions TEXT NULL`); aerr != nil && !isDuplicateColErr(aerr) {
+				return fmt.Errorf("add task_comments.mentions: %w", aerr)
+			}
 		}
-		_, err = d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS message_hidden (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			UNIQUE(message_id, user_id)
-		)`)
-		if err != nil {
-			return fmt.Errorf("create sqlite message_hidden: %w", err)
+	}
+
+	if d.IsSQLite() {
+		for _, stmt := range []string{
+			`CREATE TABLE IF NOT EXISTS message_reactions (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				emoji TEXT NOT NULL,
+				created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				UNIQUE(message_id, user_id)
+			)`,
+			`CREATE TABLE IF NOT EXISTS message_hidden (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				UNIQUE(message_id, user_id)
+			)`,
+			`CREATE TABLE IF NOT EXISTS chat_mutes (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				chat_key TEXT NOT NULL,
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				until TEXT,
+				updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				UNIQUE(chat_key, user_id)
+			)`,
+		} {
+			if _, err := d.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("ensure sqlite chat ext table: %w", err)
+			}
 		}
 		return nil
 	}
 
-	if _, err := d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS message_reactions (
-		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-		message_id bigint(20) unsigned NOT NULL,
-		user_id bigint(20) unsigned NOT NULL,
-		emoji varchar(32) NOT NULL,
-		created_at timestamp NOT NULL DEFAULT current_timestamp(),
-		PRIMARY KEY (id),
-		UNIQUE KEY message_reactions_message_user_unique (message_id, user_id),
-		KEY message_reactions_message_id_index (message_id),
-		CONSTRAINT message_reactions_message_id_foreign FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE,
-		CONSTRAINT message_reactions_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`); err != nil {
-		return fmt.Errorf("create mysql message_reactions: %w", err)
-	}
-	if _, err := d.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS message_hidden (
-		id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-		message_id bigint(20) unsigned NOT NULL,
-		user_id bigint(20) unsigned NOT NULL,
-		created_at timestamp NOT NULL DEFAULT current_timestamp(),
-		PRIMARY KEY (id),
-		UNIQUE KEY message_hidden_message_user_unique (message_id, user_id),
-		KEY message_hidden_user_id_index (user_id),
-		CONSTRAINT message_hidden_message_id_foreign FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE,
-		CONSTRAINT message_hidden_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`); err != nil {
-		return fmt.Errorf("create mysql message_hidden: %w", err)
+	for _, stmt := range []string{
+		`CREATE TABLE IF NOT EXISTS message_reactions (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			message_id bigint(20) unsigned NOT NULL,
+			user_id bigint(20) unsigned NOT NULL,
+			emoji varchar(32) NOT NULL,
+			created_at timestamp NOT NULL DEFAULT current_timestamp(),
+			PRIMARY KEY (id),
+			UNIQUE KEY message_reactions_message_user_unique (message_id, user_id),
+			KEY message_reactions_message_id_index (message_id),
+			CONSTRAINT message_reactions_message_id_foreign FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE,
+			CONSTRAINT message_reactions_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS message_hidden (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			message_id bigint(20) unsigned NOT NULL,
+			user_id bigint(20) unsigned NOT NULL,
+			created_at timestamp NOT NULL DEFAULT current_timestamp(),
+			PRIMARY KEY (id),
+			UNIQUE KEY message_hidden_message_user_unique (message_id, user_id),
+			KEY message_hidden_user_id_index (user_id),
+			CONSTRAINT message_hidden_message_id_foreign FOREIGN KEY (message_id) REFERENCES messages (id) ON DELETE CASCADE,
+			CONSTRAINT message_hidden_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS chat_mutes (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			chat_key varchar(32) NOT NULL,
+			user_id bigint(20) unsigned NOT NULL,
+			until timestamp NULL DEFAULT NULL,
+			updated_at timestamp NOT NULL DEFAULT current_timestamp(),
+			PRIMARY KEY (id),
+			UNIQUE KEY chat_mutes_chat_key_user_id_unique (chat_key, user_id),
+			KEY chat_mutes_user_id_index (user_id),
+			CONSTRAINT chat_mutes_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+	} {
+		if _, err := d.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("ensure mysql chat ext table: %w", err)
+		}
 	}
 	return nil
 }

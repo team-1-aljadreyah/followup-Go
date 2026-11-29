@@ -42,7 +42,7 @@ const (
 var AllowedExtensions = map[string]bool{
 	"png": true, "jpg": true, "jpeg": true, "gif": true, "webp": true,
 	"pdf": true, "doc": true, "docx": true, "xls": true, "xlsx": true, "ppt": true, "pptx": true,
-	"txt": true, "csv": true, "zip": true,
+	"txt": true, "csv": true, "md": true, "zip": true,
 }
 
 var VoiceExtensions = map[string]bool{
@@ -58,7 +58,7 @@ var CanonicalMimes = map[string]string{
 	"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 	"ppt":  "application/vnd.ms-powerpoint",
 	"pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-	"txt":  "text/plain", "csv": "text/csv", "zip": "application/zip",
+	"txt":  "text/plain", "csv": "text/csv", "md": "text/markdown", "zip": "application/zip",
 }
 
 var VoiceMimes = map[string]string{
@@ -170,6 +170,66 @@ func (s *Service) ListForMessages(ctx context.Context, msgIDs []int64, viewerID 
 		if err == nil {
 			out[rec.OwnerID] = append(out[rec.OwnerID], s.ToJSON(rec, viewerID))
 		}
+	}
+	return out, rows.Err()
+}
+
+// SharedChatFile represents an attachment belonging to a visible, non-deleted chat message.
+type SharedChatFile struct {
+	File      map[string]any
+	MessageID int64
+	AuthorID  int64
+	CreatedAt *time.Time
+}
+
+// ListForChatShared returns non-voice attachments for visible messages in chatKey, newest messages first and files in upload order.
+func (s *Service) ListForChatShared(ctx context.Context, viewerID int64, chatKey string, fromAuthorID int64) ([]SharedChatFile, error) {
+	q := `
+		SELECT a.id, a.owner_type, a.owner_id, a.name, a.size, a.mime, a.voice, a.disk_path, a.uploaded_by, a.at,
+		       m.author_id, m.created_at
+		FROM attachments a
+		INNER JOIN messages m ON m.id = a.owner_id
+		WHERE a.owner_type = 'message'
+		  AND m.chat_key = ?
+		  AND m.deleted_at IS NULL
+		  AND a.voice IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = m.id AND mh.user_id = ?)
+	`
+	args := []any{chatKey, viewerID}
+	if fromAuthorID > 0 {
+		q += ` AND m.author_id = ?`
+		args = append(args, fromAuthorID)
+	}
+	q += ` ORDER BY m.id DESC, a.id ASC`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SharedChatFile
+	for rows.Next() {
+		var r Record
+		var voiceRaw sql.NullString
+		var atRaw, msgCreatedRaw any
+		var msgAuthorID int64
+		if err := rows.Scan(
+			&r.ID, &r.OwnerType, &r.OwnerID, &r.Name, &r.Size, &r.Mime, &voiceRaw, &r.DiskPath, &r.UploadedBy, &atRaw,
+			&msgAuthorID, &msgCreatedRaw,
+		); err != nil {
+			continue
+		}
+		r.At = dbx.ParseTime(atRaw)
+		if voiceRaw.Valid && strings.TrimSpace(voiceRaw.String) != "" {
+			continue
+		}
+		out = append(out, SharedChatFile{
+			File:      s.ToJSON(r, viewerID),
+			MessageID: r.OwnerID,
+			AuthorID:  msgAuthorID,
+			CreatedAt: dbx.ParseTime(msgCreatedRaw),
+		})
 	}
 	return out, rows.Err()
 }
@@ -387,7 +447,7 @@ func (s *Service) uploadRegular(ctx context.Context, u *store.User, ownerType st
 	if strings.Contains(sniff, "text/html") || strings.Contains(sniff, "svg") || strings.Contains(sniff, "x-dosexec") {
 		return Record{}, httpx.ErrValidation("file", "api.attachments.type_not_allowed")
 	}
-	if store.UserHasRole(ext, []string{"png", "jpg", "jpeg", "gif", "webp", "txt", "csv"}) {
+	if store.UserHasRole(ext, []string{"png", "jpg", "jpeg", "gif", "webp", "txt", "csv", "md"}) {
 		headStr := strings.ToLower(string(raw[:headLen]))
 		if strings.Contains(headStr, "<svg") || strings.Contains(headStr, "<!doctype html") || strings.Contains(headStr, "<html") || strings.Contains(headStr, "<script") {
 			return Record{}, httpx.ErrValidation("file", "api.attachments.type_not_allowed")

@@ -309,6 +309,12 @@ paths:
       tags: [Projects]
       parameters: [{ $ref: '#/components/parameters/IdParam' }]
       responses: { '200': { description: Project } }
+  /projects/{id}/end:
+    post:
+      tags: [Projects]
+      summary: Mark a project as done (project PM, monitor or CEO)
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses: { '200': { description: Project }, '403': { description: Forbidden }, '404': { description: Not found }, '409': { description: Already done (BAD_STATE) }, '422': { description: Invalid note } }
   /projects/{id}/statuses:
     put:
       tags: [Projects]
@@ -402,9 +408,10 @@ paths:
     get:
       tags: [Tasks]
       parameters: [{ $ref: '#/components/parameters/IdParam' }]
-      responses: { '200': { description: 'TaskComment[]' } }
+      responses: { '200': { description: 'TaskComment[] (with optional mentions)' } }
     post:
       tags: [Tasks]
+      summary: Add a comment with optional member mentions (sends task_mention & task_comment)
       parameters: [{ $ref: '#/components/parameters/IdParam' }]
       responses: { '201': { description: TaskComment } }
   /tasks/{id}/history:
@@ -431,6 +438,7 @@ paths:
       responses: { '200': { description: NotificationPrefs } }
     put:
       tags: [Notifications]
+      summary: Update per-kind and chat_message notification preferences
       responses: { '200': { description: NotificationPrefs } }
   /tasks/{id}/attachments:
     get:
@@ -875,6 +883,11 @@ paths:
       tags: [Chat]
       summary: Shared media, files and links in a chat (excluding voice, deleted and hidden messages)
       responses: { '200': { description: '{ media, files, links }' }, '404': { description: Not a member } }
+  /chats/{key}/mute:
+    put:
+      tags: [Chat]
+      summary: Mute or unmute push notifications for a conversation
+      responses: { '200': { description: Conversation }, '404': { description: Not a member }, '422': { description: Invalid mute duration } }
   /messages/{id}/reaction:
     put:
       tags: [Chat]

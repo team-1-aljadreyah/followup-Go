@@ -344,6 +344,7 @@ func (s *Service) HandleConversations(w http.ResponseWriter, r *http.Request) {
 
 		unreads := map[string]int{}
 		lastMsgs := map[string]msgRow{}
+		mutes := map[string]map[string]any{}
 		var msgIDs []int64
 
 		loadUnreads := func() {
@@ -402,16 +403,21 @@ func (s *Service) HandleConversations(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		loadMutes := func() {
+			mutes = s.loadActiveMutesForUser(ctx, u.ID, visibleKeys)
+		}
 
 		if !s.db.IsSQLite() {
 			var wg sync.WaitGroup
-			wg.Add(2)
+			wg.Add(3)
 			go func() { defer wg.Done(); loadUnreads() }()
 			go func() { defer wg.Done(); loadLatest() }()
+			go func() { defer wg.Done(); loadMutes() }()
 			wg.Wait()
 		} else {
 			loadUnreads()
 			loadLatest()
+			loadMutes()
 		}
 
 		filesByMsg, _ := s.attachments.ListForMessages(ctx, msgIDs, u.ID)
@@ -419,6 +425,9 @@ func (s *Service) HandleConversations(w http.ResponseWriter, r *http.Request) {
 		for _, conv := range conversations {
 			k := conv["key"].(string)
 			conv["unread"] = unreads[k]
+			if mu, ok := mutes[k]; ok {
+				conv["muted"] = mu
+			}
 			if m, ok := lastMsgs[k]; ok {
 				conv["last_message"] = m.toJSON(filesByMsg[m.id], reactionsByMsg[m.id])
 			}
@@ -825,7 +834,121 @@ func (s *Service) HandleLeaveGroup(w http.ResponseWriter, r *http.Request) {
 	httpx.Success(w, nil)
 }
 
+func (s *Service) HandleMute(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	key := chi.URLParam(r, "key")
+	members, err := s.membersForOrFail(r.Context(), u, key)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	body, err := httpx.DecodeMap(r)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	rawFor, hasFor := body["for"]
+	if !hasFor {
+		httpx.HandleErr(w, r, httpx.ErrValidation("for", "api.chat.mute_invalid"))
+		return
+	}
+	now := time.Now().UTC()
+	clearMute := rawFor == nil
+	var untilPtr *time.Time
+	if !clearMute {
+		forStr, ok := rawFor.(string)
+		if !ok {
+			httpx.HandleErr(w, r, httpx.ErrValidation("for", "api.chat.mute_invalid"))
+			return
+		}
+		switch forStr {
+		case "8h":
+			t := now.Add(8 * time.Hour)
+			untilPtr = &t
+		case "1w":
+			t := now.Add(7 * 24 * time.Hour)
+			untilPtr = &t
+		case "always":
+			untilPtr = nil
+		default:
+			httpx.HandleErr(w, r, httpx.ErrValidation("for", "api.chat.mute_invalid"))
+			return
+		}
+	}
+	err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
+		if clearMute {
+			_, err := tx.ExecContext(r.Context(), `DELETE FROM chat_mutes WHERE chat_key = ? AND user_id = ?`, key, u.ID)
+			return err
+		}
+		var untilArg any
+		if untilPtr != nil {
+			untilArg = dbx.FormatDBTime(*untilPtr)
+		}
+		if s.db.IsSQLite() {
+			_, err := tx.ExecContext(r.Context(), `
+				INSERT INTO chat_mutes (chat_key, user_id, until)
+				VALUES (?, ?, ?)
+				ON CONFLICT(chat_key, user_id) DO UPDATE SET until = excluded.until
+			`, key, u.ID, untilArg)
+			return err
+		}
+		_, err := tx.ExecContext(r.Context(), `
+			INSERT INTO chat_mutes (chat_key, user_id, until)
+			VALUES (?, ?, ?)
+			ON DUPLICATE KEY UPDATE until = VALUES(until)
+		`, key, u.ID, untilArg)
+		return err
+	})
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	httpx.Success(w, s.buildConversation(r.Context(), key, u.ID, members))
+}
+
 // Helpers
+
+func (s *Service) loadActiveMutesForUser(ctx context.Context, userID int64, keys []string) map[string]map[string]any {
+	out := map[string]map[string]any{}
+	if len(keys) == 0 {
+		return out
+	}
+	ph := strings.Repeat("?,", len(keys))
+	ph = ph[:len(ph)-1]
+	args := make([]any, 0, len(keys)+1)
+	args = append(args, userID)
+	for _, k := range keys {
+		args = append(args, k)
+	}
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT chat_key, until FROM chat_mutes
+		WHERE user_id = ? AND chat_key IN (%s)
+	`, ph), args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	now := time.Now().UTC()
+	for rows.Next() {
+		var ck string
+		var untilRaw any
+		if rows.Scan(&ck, &untilRaw) != nil {
+			continue
+		}
+		if untilRaw == nil {
+			out[ck] = map[string]any{}
+			continue
+		}
+		if sVal, ok := untilRaw.(string); ok && strings.TrimSpace(sVal) == "" {
+			out[ck] = map[string]any{}
+			continue
+		}
+		if ut := dbx.ParseTime(untilRaw); ut != nil && ut.After(now) {
+			out[ck] = map[string]any{"until": store.IsoTime(ut)}
+		}
+	}
+	return out
+}
 
 func (s *Service) membersForOrFail(ctx context.Context, u *store.User, key string) ([]int64, error) {
 	members, ok := s.ChatMembers(ctx, key)
@@ -891,6 +1014,9 @@ func (s *Service) buildConversation(ctx context.Context, key string, userID int6
 	}
 	if titleEn.Valid && titleEn.String != "" {
 		out["title_en"] = titleEn.String
+	}
+	if mu, ok := s.loadActiveMutesForUser(ctx, userID, []string{key})[key]; ok {
+		out["muted"] = mu
 	}
 
 	row := s.db.QueryRowContext(ctx, `
@@ -1332,11 +1458,18 @@ func (s *Service) HandleShared(w http.ResponseWriter, r *http.Request) {
 		fromID = parsed
 	}
 
+	sharedFiles, err := s.attachments.ListForChatShared(r.Context(), u.ID, key, fromID)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+
 	q := `
-		SELECT id, chat_key, author_id, body, reply_to_id, mentions, deleted_at, created_at
+		SELECT id, author_id, body, created_at
 		FROM messages
 		WHERE chat_key = ? AND deleted_at IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = messages.id AND mh.user_id = ?)
+		  AND (LOWER(body) LIKE '%http%' OR LOWER(body) LIKE '%www.%')
 	`
 	args := []any{key, u.ID}
 	if fromID > 0 {
@@ -1350,49 +1483,40 @@ func (s *Service) HandleShared(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
-	var list []msgRow
-	var msgIDs []int64
-	for rows.Next() {
-		if m, err := scanMsgRow(rows); err == nil {
-			list = append(list, m)
-			msgIDs = append(msgIDs, m.id)
-		}
-	}
-	_ = rows.Close()
+	defer rows.Close()
 
-	filesByMsg, _ := s.attachments.ListForMessages(r.Context(), msgIDs, u.ID)
 	media := []map[string]any{}
 	files := []map[string]any{}
-	links := []map[string]any{}
-
-	for _, m := range list {
-		createdAt := store.IsoTime(m.createdAt)
-		msgFiles := filesByMsg[m.id]
-		for i := len(msgFiles) - 1; i >= 0; i-- {
-			att := msgFiles[i]
-			if att["voice"] != nil {
-				continue
-			}
-			item := map[string]any{
-				"file":       att,
-				"message_id": m.id,
-				"author_id":  m.authorID,
-				"created_at": createdAt,
-			}
-			if isSharedImage(strVal(att["mime"]), strVal(att["name"])) {
-				media = append(media, item)
-			} else {
-				files = append(files, item)
-			}
+	for _, sf := range sharedFiles {
+		item := map[string]any{
+			"file":       sf.File,
+			"message_id": sf.MessageID,
+			"author_id":  sf.AuthorID,
+			"created_at": store.IsoTime(sf.CreatedAt),
 		}
-		for _, lk := range extractLinks(m.body) {
-			links = append(links, map[string]any{
-				"link":       lk.link,
-				"href":       lk.href,
-				"message_id": m.id,
-				"author_id":  m.authorID,
-				"created_at": createdAt,
-			})
+		if isSharedImage(strVal(sf.File["mime"]), strVal(sf.File["name"])) {
+			media = append(media, item)
+		} else {
+			files = append(files, item)
+		}
+	}
+
+	links := []map[string]any{}
+	for rows.Next() {
+		var mid, aid int64
+		var body string
+		var createdRaw any
+		if rows.Scan(&mid, &aid, &body, &createdRaw) == nil {
+			createdAt := store.IsoTime(dbx.ParseTime(createdRaw))
+			for _, lk := range extractLinks(body) {
+				links = append(links, map[string]any{
+					"link":       lk.link,
+					"href":       lk.href,
+					"message_id": mid,
+					"author_id":  aid,
+					"created_at": createdAt,
+				})
+			}
 		}
 	}
 
@@ -1423,7 +1547,7 @@ type chatLink struct {
 }
 
 var (
-	chatLinkRegex = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>"'«»]+`)
+	chatLinkRegex = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s\p{Z}<>"'«»]+`)
 	alphaNumRegex = regexp.MustCompile(`[a-zA-Z0-9]`)
 )
 
@@ -1569,7 +1693,7 @@ func isSingleValidEmoji(s string) bool {
 
 func isEmojiPicto(r rune) bool {
 	switch {
-	case r >= 0x1F300 && r <= 0x1FAFF:
+	case r >= 0x1F000 && r <= 0x1FAFF:
 		return true
 	case r >= 0x2600 && r <= 0x27BF:
 		return true
@@ -1581,7 +1705,7 @@ func isEmojiPicto(r rune) bool {
 		return true
 	case r >= 0x25AA && r <= 0x25FE:
 		return true
-	case r == 0x00A9 || r == 0x00AE || r == 0x203C || r == 0x2049 || r == 0x2122 || r == 0x2139 || r == 0x3030 || r == 0x303D || r == 0x3297 || r == 0x3299:
+	case r == 0x00A9 || r == 0x00AE || r == 0x203C || r == 0x2049 || r == 0x2122 || r == 0x2139 || r == 0x24C2 || r == 0x2934 || r == 0x2935 || r == 0x3030 || r == 0x303D || r == 0x3297 || r == 0x3299:
 		return true
 	default:
 		return false

@@ -79,6 +79,15 @@ func TestNotificationAndChatPayloads(t *testing.T) {
 	if pChat["title"] != "Ahmed Kareem · Portal" || !strings.Contains(pChat["body"].(string), "Sent an attachment") {
 		t.Fatalf("unexpected chat payload: %v", pChat)
 	}
+
+	// team_joined routes push click to /teams/{team_id}
+	pTeamJoin := svc.buildNotificationPayload(14, recEn, "team_joined", actor, nil, nil, nil, nil, ptrI64(7), nil, "", "", "", map[string]any{
+		"team_name":    "فريق التصميم",
+		"team_name_en": "Design Team",
+	})
+	if pTeamJoin["url"] != "/teams/7" {
+		t.Fatalf("expected team_joined push url /teams/7, got %v", pTeamJoin["url"])
+	}
 }
 
 func TestBatchQueueAndConcurrentDeliveryAndGoneCleanup(t *testing.T) {

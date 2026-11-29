@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"followapi/internal/advanced"
@@ -24,15 +25,25 @@ const (
 	defaultLimit = 24
 	maxLimit     = 50
 	maxGiphyOff  = 4999
+	cacheTTL     = 10 * time.Minute
+	maxCacheSize = 500
 )
 
 var gifIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+type cacheEntry struct {
+	payload   map[string]any
+	expiresAt time.Time
+}
 
 type Service struct {
 	cfg         config.Config
 	advanced    *advanced.Service
 	attachments *attachments.Service
 	client      *http.Client
+
+	mu    sync.RWMutex
+	cache map[string]cacheEntry
 }
 
 func New(cfg config.Config, adv *advanced.Service, att *attachments.Service) *Service {
@@ -41,6 +52,7 @@ func New(cfg config.Config, adv *advanced.Service, att *attachments.Service) *Se
 		advanced:    adv,
 		attachments: att,
 		client:      &http.Client{Timeout: 10 * time.Second},
+		cache:       make(map[string]cacheEntry),
 	}
 }
 
@@ -54,6 +66,7 @@ type giphyImageRendition struct {
 type giphyGIFObject struct {
 	ID     string                         `json:"id"`
 	Title  string                         `json:"title"`
+	Rating string                         `json:"rating"`
 	Images map[string]giphyImageRendition `json:"images"`
 }
 
@@ -81,6 +94,10 @@ func unavailableErr() error {
 func (s *Service) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	u := httpx.UserFrom(ctx)
+	if err := s.advanced.RequireFeature(ctx, u, "chat"); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
 	if err := s.advanced.RequireFeature(ctx, u, "gifs"); err != nil {
 		httpx.HandleErr(w, r, err)
 		return
@@ -97,6 +114,13 @@ func (s *Service) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := parseLimit(r.URL.Query().Get("limit"))
 	offset := parseOffset(r.URL.Query().Get("pos"))
+	loc := httpx.LocaleFrom(ctx)
+
+	cacheKey := fmt.Sprintf("s|%s|%d|%d|%s", loc, limit, offset, strings.ToLower(q))
+	if cached := s.getCached(cacheKey); cached != nil {
+		httpx.Success(w, cached)
+		return
+	}
 
 	params := url.Values{}
 	params.Set("api_key", s.cfg.GifAPIKey)
@@ -104,7 +128,7 @@ func (s *Service) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	params.Set("limit", strconv.Itoa(limit))
 	params.Set("offset", strconv.Itoa(offset))
 	params.Set("rating", "g")
-	if httpx.LocaleFrom(ctx) == "ar" {
+	if loc == "ar" {
 		params.Set("lang", "ar")
 	}
 
@@ -113,12 +137,17 @@ func (s *Service) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
+	s.setCached(cacheKey, res)
 	httpx.Success(w, res)
 }
 
 func (s *Service) HandleTrending(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	u := httpx.UserFrom(ctx)
+	if err := s.advanced.RequireFeature(ctx, u, "chat"); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
 	if err := s.advanced.RequireFeature(ctx, u, "gifs"); err != nil {
 		httpx.HandleErr(w, r, err)
 		return
@@ -130,13 +159,20 @@ func (s *Service) HandleTrending(w http.ResponseWriter, r *http.Request) {
 
 	limit := parseLimit(r.URL.Query().Get("limit"))
 	offset := parseOffset(r.URL.Query().Get("pos"))
+	loc := httpx.LocaleFrom(ctx)
+
+	cacheKey := fmt.Sprintf("t|%s|%d|%d", loc, limit, offset)
+	if cached := s.getCached(cacheKey); cached != nil {
+		httpx.Success(w, cached)
+		return
+	}
 
 	params := url.Values{}
 	params.Set("api_key", s.cfg.GifAPIKey)
 	params.Set("limit", strconv.Itoa(limit))
 	params.Set("offset", strconv.Itoa(offset))
 	params.Set("rating", "g")
-	if httpx.LocaleFrom(ctx) == "ar" {
+	if loc == "ar" {
 		params.Set("lang", "ar")
 	}
 
@@ -145,6 +181,7 @@ func (s *Service) HandleTrending(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
+	s.setCached(cacheKey, res)
 	httpx.Success(w, res)
 }
 
@@ -218,6 +255,11 @@ func (s *Service) HandleSendMessageGif(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, httpx.ErrValidation("gif_id", "api.gifs.invalid_id"))
 		return
 	}
+	// Enforce rating=g strictly even when fetching by ID directly.
+	if rating := strings.TrimSpace(single.Data.Rating); rating != "" && !strings.EqualFold(rating, "g") {
+		httpx.HandleErr(w, r, httpx.ErrValidation("gif_id", "api.gifs.invalid_id"))
+		return
+	}
 
 	raw, dlErr := s.downloadGifBytes(ctx, single.Data.Images)
 	if dlErr != nil {
@@ -232,6 +274,34 @@ func (s *Service) HandleSendMessageGif(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.Success(w, s.attachments.ToJSON(rec, u.ID), http.StatusCreated)
+}
+
+func (s *Service) getCached(key string) map[string]any {
+	now := time.Now()
+	s.mu.RLock()
+	ent, ok := s.cache[key]
+	s.mu.RUnlock()
+	if !ok || now.After(ent.expiresAt) {
+		return nil
+	}
+	return ent.payload
+}
+
+func (s *Service) setCached(key string, payload map[string]any) {
+	now := time.Now()
+	s.mu.Lock()
+	if len(s.cache) >= maxCacheSize {
+		for k, v := range s.cache {
+			if now.After(v.expiresAt) {
+				delete(s.cache, k)
+			}
+		}
+		if len(s.cache) >= maxCacheSize {
+			s.cache = make(map[string]cacheEntry)
+		}
+	}
+	s.cache[key] = cacheEntry{payload: payload, expiresAt: now.Add(cacheTTL)}
+	s.mu.Unlock()
 }
 
 func (s *Service) baseURL() string {

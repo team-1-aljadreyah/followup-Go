@@ -297,6 +297,19 @@ CREATE TABLE `chat_reads` (
   CONSTRAINT `chat_reads_user_id_foreign` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB AUTO_INCREMENT=15 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+DROP TABLE IF EXISTS `chat_mutes`;
+CREATE TABLE `chat_mutes` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `chat_key` varchar(32) NOT NULL,
+  `user_id` bigint(20) unsigned NOT NULL,
+  `until` timestamp NULL DEFAULT NULL,
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `chat_mutes_chat_key_user_id_unique` (`chat_key`,`user_id`),
+  KEY `chat_mutes_user_id_index` (`user_id`),
+  CONSTRAINT `chat_mutes_user_id_foreign` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 DROP TABLE IF EXISTS `code_sequences`;
 CREATE TABLE `code_sequences` (
   `name` varchar(32) NOT NULL,
@@ -882,6 +895,7 @@ CREATE TABLE `task_comments` (
   `task_id` bigint(20) unsigned NOT NULL,
   `author_id` bigint(20) unsigned NOT NULL,
   `body` text NOT NULL,
+  `mentions` text DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
   KEY `task_comments_author_id_foreign` (`author_id`),

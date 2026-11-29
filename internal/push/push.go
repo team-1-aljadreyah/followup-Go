@@ -339,11 +339,15 @@ func (s *Service) QueueForChatMessage(ctx context.Context, messageID int64, body
 		for uid := range subsByUser {
 			subUserIDs = append(subUserIDs, uid)
 		}
+		skipped := s.chatPushSkippedUsers(qCtx, chatKey, subUserIDs)
 		usersMap, _ := store.LoadUsersByIDs(qCtx, s.db, s.cfg.AppURL, subUserIDs)
 		chatKind, titleAr, titleEn := s.resolveChatTitle(qCtx, chatKey)
 		msgID := messageID
 		ck := chatKey
 		for uid, subs := range subsByUser {
+			if skipped[uid] {
+				continue
+			}
 			rec := usersMap[uid]
 			if rec == nil || !rec.Active {
 				continue
@@ -375,6 +379,52 @@ func (s *Service) QueueForChatMessage(ctx context.Context, messageID int64, body
 		return
 	}
 	run(ctx)
+}
+
+func (s *Service) chatPushSkippedUsers(ctx context.Context, chatKey string, userIDs []int64) map[int64]bool {
+	skipped := map[int64]bool{}
+	if len(userIDs) == 0 {
+		return skipped
+	}
+	ph, idArgs := dbx.InInt64(userIDs)
+
+	muteArgs := append([]any{chatKey}, idArgs...)
+	mRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT user_id, until FROM chat_mutes
+		WHERE chat_key = ? AND user_id IN (%s)
+	`, ph), muteArgs...)
+	if err == nil {
+		now := time.Now().UTC()
+		for mRows.Next() {
+			var uid int64
+			var untilRaw any
+			if mRows.Scan(&uid, &untilRaw) == nil {
+				if untilRaw == nil {
+					skipped[uid] = true
+				} else if sVal, ok := untilRaw.(string); ok && strings.TrimSpace(sVal) == "" {
+					skipped[uid] = true
+				} else if ut := dbx.ParseTime(untilRaw); ut != nil && ut.After(now) {
+					skipped[uid] = true
+				}
+			}
+		}
+		_ = mRows.Close()
+	}
+
+	pRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT user_id FROM notification_preferences
+		WHERE kind = 'chat_message' AND enabled = 0 AND user_id IN (%s)
+	`, ph), idArgs...)
+	if err == nil {
+		for pRows.Next() {
+			var uid int64
+			if pRows.Scan(&uid) == nil {
+				skipped[uid] = true
+			}
+		}
+		_ = pRows.Close()
+	}
+	return skipped
 }
 
 func (s *Service) enqueue(j Job) {
@@ -735,6 +785,19 @@ func notificationTitleAndBody(kind string, d map[string]any, who, chatKind, chat
 			b = fmt.Sprintf("%s (%s): %s", who, taskCode, support.TruncateRunes(note, 110))
 		}
 		return fmt.Sprintf("New comment · %s", taskCode), b
+	case "task_mention":
+		if ar {
+			b := fmt.Sprintf("%s ذكرك في %s", who, taskSubject)
+			if note != "" {
+				b = fmt.Sprintf("%s (%s): %s", who, taskCode, support.TruncateRunes(note, 110))
+			}
+			return fmt.Sprintf("ذِكر في تعليق · %s", taskCode), b
+		}
+		b := fmt.Sprintf("%s mentioned you on %s", who, taskSubject)
+		if note != "" {
+			b = fmt.Sprintf("%s (%s): %s", who, taskCode, support.TruncateRunes(note, 110))
+		}
+		return fmt.Sprintf("Mentioned in comment · %s", taskCode), b
 	case "task_due_changed":
 		due := strVal(d["due"])
 		if ar {
@@ -1022,7 +1085,7 @@ func notificationURL(rec *store.User, kind string, d map[string]any, projectID, 
 	if kind == "person_rated" {
 		return fmt.Sprintf("/performance/%d#ratings", rec.ID)
 	}
-	if kind == "team_rated" && teamID != nil {
+	if (kind == "team_rated" || kind == "team_joined") && teamID != nil {
 		return fmt.Sprintf("/teams/%d", *teamID)
 	}
 	if projectID != nil {

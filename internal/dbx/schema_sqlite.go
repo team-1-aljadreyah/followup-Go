@@ -262,6 +262,7 @@ var sqliteStatements = []string{
 		task_id INTEGER NOT NULL REFERENCES tasks(id),
 		author_id INTEGER NOT NULL REFERENCES users(id),
 		body TEXT NOT NULL,
+		mentions TEXT,
 		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
 	`CREATE TABLE IF NOT EXISTS task_events (
@@ -379,6 +380,14 @@ var sqliteStatements = []string{
 		chat_key TEXT NOT NULL,
 		user_id INTEGER NOT NULL REFERENCES users(id),
 		last_message_id INTEGER NOT NULL DEFAULT 0,
+		updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(chat_key, user_id)
+	)`,
+	`CREATE TABLE IF NOT EXISTS chat_mutes (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		chat_key TEXT NOT NULL,
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		until TEXT,
 		updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		UNIQUE(chat_key, user_id)
 	)`,

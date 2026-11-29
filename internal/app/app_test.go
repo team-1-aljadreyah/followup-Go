@@ -3,7 +3,9 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -17,11 +19,14 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	webpush "github.com/SherClockHolmes/webpush-go"
 	"github.com/gorilla/websocket"
 	"golang.org/x/crypto/bcrypt"
 
@@ -493,6 +498,50 @@ func TestProjectsTasksDependenciesBugsAndAttachments(t *testing.T) {
 	dlBytes, _ := io.ReadAll(dlRes.Body)
 	if dlRes.StatusCode != 200 || string(dlBytes) != "hello attachment payload" {
 		t.Fatalf("signed download failed (%d): %q", dlRes.StatusCode, string(dlBytes))
+	}
+
+	// Upload Markdown (.md) attachment -> 201 text/markdown, while script-bearing .md -> 422
+	uploadMD := func(fname, body string) (*http.Response, []byte) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		part, _ := w.CreateFormFile("file", fname)
+		_, _ = part.Write([]byte(body))
+		_ = w.Close()
+		req, _ := http.NewRequest("POST", e.srv.URL+fmt.Sprintf("/api/v1/tasks/%d/attachments", t1ID), &buf)
+		req.Header.Set("Authorization", "Bearer "+empTok)
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		return res, raw
+	}
+	mdBody := "# Release Notes\n\n- Accepted markdown attachment\n"
+	mdRes, mdRaw := uploadMD("notes.md", mdBody)
+	if mdRes.StatusCode != 201 {
+		t.Fatalf("expected .md upload 201, got %d: %s", mdRes.StatusCode, string(mdRaw))
+	}
+	var mdWrap apiResp
+	_ = json.Unmarshal(mdRaw, &mdWrap)
+	var mdObj map[string]any
+	_ = json.Unmarshal(mdWrap.Data, &mdObj)
+	if mdObj["mime"] != "text/markdown" {
+		t.Fatalf("expected text/markdown mime for .md, got %v", mdObj["mime"])
+	}
+	mdDL, err := http.Get(mdObj["url"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mdDL.Body.Close()
+	mdGot, _ := io.ReadAll(mdDL.Body)
+	if mdDL.StatusCode != 200 || string(mdGot) != mdBody {
+		t.Fatalf("markdown download mismatch (%d): %q", mdDL.StatusCode, string(mdGot))
+	}
+	badMDRes, _ := uploadMD("evil.md", "<script>alert(1)</script>")
+	if badMDRes.StatusCode != 422 {
+		t.Fatalf("expected script-bearing .md to fail 422, got %d", badMDRes.StatusCode)
 	}
 }
 
@@ -1230,6 +1279,19 @@ func TestContractFixesParts1To3(t *testing.T) {
 	if !strings.Contains(leadJoinNote, "Platform Team") || !strings.Contains(m4JoinNote, "Platform Team") {
 		t.Fatalf("expected team_joined note for lead (%q) and member (%q)", leadJoinNote, m4JoinNote)
 	}
+	m4Tok := e.login("m4@example.com", pw)
+	_, m4NotifResp, _ := e.req("GET", "/api/v1/notifications", m4Tok, nil)
+	var m4Notifs []map[string]any
+	_ = json.Unmarshal(m4NotifResp.Data, &m4Notifs)
+	foundTeamJoinID := false
+	for _, n := range m4Notifs {
+		if n["kind"] == "team_joined" && n["team_id"] != nil && int64(n["team_id"].(float64)) == teamID {
+			foundTeamJoinID = true
+		}
+	}
+	if !foundTeamJoinID {
+		t.Fatalf("expected GET /notifications team_joined to carry team_id=%d, got %v", teamID, m4Notifs)
+	}
 
 	// 2. Bilingual CSV import roles
 	code, csvResp, raw := e.req("POST", "/api/v1/admin/users/import", adminTok, map[string]any{
@@ -1593,10 +1655,6 @@ func TestContractFixesParts1To3(t *testing.T) {
 	}
 }
 
-
-
-
-
 func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	pw := "Password#1234"
 
@@ -1666,8 +1724,20 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 		case "/g2":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
-					"id":    "g2",
-					"title": "Bravo!",
+					"id":     "g2",
+					"title":  "Bravo!",
+					"rating": "g",
+					"images": map[string]any{
+						"downsized": map[string]any{"url": mockSrvURL + "/files/g2.gif", "size": strconv.Itoa(len(validGif))},
+					},
+				},
+			})
+		case "/pg_gif":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"id":     "pg_gif",
+					"title":  "Not G Rated",
+					"rating": "pg-13",
 					"images": map[string]any{
 						"downsized": map[string]any{"url": mockSrvURL + "/files/g2.gif", "size": strconv.Itoa(len(validGif))},
 					},
@@ -1716,11 +1786,11 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	dkey := dir["key"].(string)
 
 	// Seed messages in group:
-	// m1: emp1 sends link message (also for hide/delete/shared test)
-	// m2: emp2 sends message with file (png), voice audio, and link punctuation edge cases
+	// m1: emp1 sends link message (also for hide/delete/shared test + NBSP boundary)
+	// m2: emp2 sends message with two PNGs, PDF, voice audio, and link punctuation edge cases
 	// m3: emp1 sends empty message for GIF send & delete-for-everyone
 	code, m1Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", gkey), emp1Tok, map[string]any{
-		"body": "Check https://example.com/Go_(language). and www.follow.dev/path،",
+		"body": "Check https://example.com/Go_(language). and www.follow.dev/path، plus https://example.com/nbsp\u00A0afterwords",
 	})
 	if code != 201 {
 		t.Fatalf("send m1 failed: %d", code)
@@ -1750,7 +1820,7 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	_ = json.Unmarshal(dmResp.Data, &dm)
 	dmID := int64(dm["id"].(float64))
 
-	// Upload PNG + PDF + Voice on m2 / m3
+	// Upload PNG + PNG2 + PDF + Voice on m2 / m3
 	uploadBytes := func(tok string, mid int64, fieldFile, fname string, data []byte, voiceJSON string) string {
 		var buf bytes.Buffer
 		mw := multipart.NewWriter(&buf)
@@ -1781,6 +1851,7 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	im.Set(0, 0, color.RGBA{R: 255, A: 255})
 	_ = png.Encode(&pngBuf, im)
 	uploadBytes(emp2Tok, m2ID, "file", "shot.png", pngBuf.Bytes(), "")
+	uploadBytes(emp2Tok, m2ID, "file", "shot2.png", pngBuf.Bytes(), "")
 	uploadBytes(emp2Tok, m2ID, "file", "spec.pdf", []byte("%PDF-1.4\n..."), "")
 
 	// Upload voice on its own message so m2 stays with png+pdf and mVoice has voice (must NOT appear in shared!)
@@ -1811,6 +1882,19 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	code, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), outTok, map[string]any{"emoji": "👍"})
 	if code != 404 {
 		t.Fatalf("expected 404 reaction from non-member, got %d", code)
+	}
+
+	// Newly expanded Unicode ranges & flag pairs -> 200
+	for _, good := range []string{"🆕", "🆗", "🆙", "🇮🇶", "🀄", "Ⓜ️", "⤴️", "⤵️"} {
+		code, rResp, raw := e.req("PUT", fmt.Sprintf("/api/v1/messages/%d/reaction", m3ID), emp1Tok, map[string]any{"emoji": good})
+		if code != 200 {
+			t.Fatalf("expected 200 for valid emoji %q, got code=%d raw=%s", good, code, string(raw))
+		}
+		var rm map[string]any
+		_ = json.Unmarshal(rResp.Data, &rm)
+		if rm["reactions"] == nil {
+			t.Fatalf("expected reactions populated for %q", good)
+		}
 	}
 
 	// emp1 -> 👍, pm -> 👍, emp2 -> ❤️ ; then emp1 replaces 👍 with 👨‍👩‍👧‍👦 (pm's 👍 stays older than ❤️!)
@@ -1869,7 +1953,7 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 		t.Fatalf("unexpected search response (%v), sawLangAr=%v", srObj, sawSearchLangAr)
 	}
 
-	// Non-author cannot attach GIF (403); non-member -> 404; invalid gif_id -> 422 on gif_id
+	// Non-author cannot attach GIF (403); non-member -> 404; invalid/non-G gif_id -> 422 on gif_id
 	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), emp2Tok, map[string]any{"gif_id": "g2"})
 	if code != 403 {
 		t.Fatalf("expected 403 sending gif to another user's message, got %d", code)
@@ -1881,6 +1965,10 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	code, badGifErr, _ := e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), emp1Tok, map[string]any{"gif_id": "missing_gif"})
 	if code != 422 || badGifErr.Errors["gif_id"] == nil {
 		t.Fatalf("expected 422 on gif_id for missing_gif, got code=%d errs=%v", code, badGifErr.Errors)
+	}
+	code, pgGifErr, _ := e.req("POST", fmt.Sprintf("/api/v1/messages/%d/gif", m3ID), emp1Tok, map[string]any{"gif_id": "pg_gif"})
+	if code != 422 || pgGifErr.Errors["gif_id"] == nil {
+		t.Fatalf("expected 422 on gif_id for non-G rating, got code=%d errs=%v", code, pgGifErr.Errors)
 	}
 
 	// Valid GIF send saves attachment locally & returns attachment JSON
@@ -1895,7 +1983,7 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 		t.Fatalf("unexpected gif attachment object: %v", sgAtt)
 	}
 
-	// Disable GIFs feature switch -> non-CEO 403 FEATURE_OFF, CEO still works!
+	// Disable GIFs or chat feature switch -> non-CEO 403 FEATURE_OFF, CEO still works!
 	_, advGet, _ := e.req("GET", "/api/v1/admin/advanced", ceoTok, nil)
 	var advData map[string]any
 	_ = json.Unmarshal(advGet.Data, &advData)
@@ -1912,17 +2000,28 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 		t.Fatalf("expected CEO exempt from features.gifs=false, got %d", code)
 	}
 	feats["gifs"] = true
+	feats["chat"] = false
+	_, _, _ = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
+	code, chatOffErr, _ := e.req("GET", "/api/v1/gifs/search?q=clap", emp1Tok, nil)
+	if code != 403 || chatOffErr.Code != "FEATURE_OFF" {
+		t.Fatalf("expected 403 FEATURE_OFF when features.chat=false, got code=%d errCode=%q", code, chatOffErr.Code)
+	}
+	feats["chat"] = true
 	_, _, _ = e.req("PUT", "/api/v1/admin/advanced", ceoTok, map[string]any{"rules": rules})
 
-	// Downstream GIF API outage -> 503 GIFS_UNAVAILABLE
+	// Cache serves previous trending/search while upstream is down; uncached query -> 503 GIFS_UNAVAILABLE
 	gifDown = true
-	code, downErr, _ := e.req("GET", "/api/v1/gifs/search?q=test", emp1Tok, nil)
+	code, cachedResp, _ := e.req("GET", "/api/v1/gifs/search?q=clap&limit=24&pos=1", emp1Tok, nil)
+	if code != 200 || cachedResp.Data == nil {
+		t.Fatalf("expected cached GIF search hit during upstream outage, got code=%d", code)
+	}
+	code, downErr, _ := e.req("GET", "/api/v1/gifs/search?q=offline-test", emp1Tok, nil)
 	if code != 503 || downErr.Code != "GIFS_UNAVAILABLE" {
 		t.Fatalf("expected 503 GIFS_UNAVAILABLE when upstream fails, got code=%d err=%q", code, downErr.Code)
 	}
 	gifDown = false
 
-	// 3. Shared endpoint BEFORE hide/delete checks media (shot.png + Bravo!.gif), files (spec.pdf), links, excluding voice!
+	// 3. Shared endpoint BEFORE hide/delete checks media (Bravo!.gif, shot.png, shot2.png in message DESC + upload ASC), files (spec.pdf), links, excluding voice!
 	code, shResp, raw := e.req("GET", fmt.Sprintf("/api/v1/chats/%s/shared", gkey), emp1Tok, nil)
 	if code != 200 {
 		t.Fatalf("GET /shared failed (%d): %s", code, string(raw))
@@ -1932,12 +2031,22 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	shMedia := sh["media"].([]any)
 	shFiles := sh["files"].([]any)
 	shLinks := sh["links"].([]any)
-	if len(shMedia) != 2 || len(shFiles) != 1 || len(shLinks) != 3 {
-		t.Fatalf("expected 2 media, 1 file, 3 links (and 0 voice), got media=%d files=%d links=%d (%s)", len(shMedia), len(shFiles), len(shLinks), string(raw))
+	if len(shMedia) != 3 || len(shFiles) != 1 || len(shLinks) != 4 {
+		t.Fatalf("expected 3 media, 1 file, 4 links (and 0 voice), got media=%d files=%d links=%d (%s)", len(shMedia), len(shFiles), len(shLinks), string(raw))
 	}
-	// Check link punctuation & www normalization on m1 (oldest of the 3 links, so index 2 in newest-first)
+	// Verify files within m2 keep natural upload order (shot.png before shot2.png) after Bravo!.gif from m3
+	m2First := shMedia[1].(map[string]any)["file"].(map[string]any)["name"]
+	m2Second := shMedia[2].(map[string]any)["file"].(map[string]any)["name"]
+	if m2First != "shot.png" || m2Second != "shot2.png" {
+		t.Fatalf("expected m2 media in upload order [shot.png, shot2.png], got [%v, %v]", m2First, m2Second)
+	}
+	// Check link punctuation, NBSP boundary & www normalization on m1 (oldest message; links inside m1 are in body order)
+	lNbsp := shLinks[3].(map[string]any)
 	lWWW := shLinks[2].(map[string]any)
 	lParen := shLinks[1].(map[string]any)
+	if lNbsp["link"] != "https://example.com/nbsp" {
+		t.Fatalf("expected NBSP to end link cleanly, got %v", lNbsp)
+	}
 	if lWWW["link"] != "www.follow.dev/path" || lWWW["href"] != "https://www.follow.dev/path" {
 		t.Fatalf("expected www normalization stripping Arabic comma, got %v", lWWW)
 	}
@@ -2046,9 +2155,472 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 	if code != 422 {
 		t.Fatalf("expected 422 reacting to deleted message, got %d (%v)", code, rxDelErr)
 	}
-
 }
 
-   
+func TestBatchBCChatMutePrefsTaskMentionsAndProjectEnd(t *testing.T) {
+	pw := "Password#1234"
+	vapidPriv, vapidPub, err := webpush.GenerateVAPIDKeys()
+	if err != nil {
+		t.Fatalf("generate VAPID keys failed: %v", err)
+	}
+	var pushMu sync.Mutex
+	pushHits := map[string]int{}
+	pushSink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pushMu.Lock()
+		pushHits[r.URL.Path]++
+		pushMu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer pushSink.Close()
 
+	e := newTestEnvWith(t, func(cfg *config.Config) {
+		cfg.VAPIDPublicKey = vapidPub
+		cfg.VAPIDPrivateKey = vapidPriv
+		cfg.VAPIDSubject = "mailto:ops@example.com"
+	})
 
+	ceoID := e.seedUser("CEO", "ceo@example.com", "ceo", pw, nil, nil)
+	monID := e.seedUser("Monitor", "mon@example.com", "monitor", pw, nil, nil)
+	leadID := e.seedUser("Lead", "lead@example.com", "lead", pw, nil, nil)
+	emp1ID := e.seedUser("Emp1", "emp1@example.com", "employee", pw, nil, nil)
+	emp2ID := e.seedUser("Emp2", "emp2@example.com", "employee", pw, nil, nil)
+	emp3ID := e.seedUser("Emp3", "emp3@example.com", "employee", pw, nil, nil)
+	outID := e.seedUser("Outsider", "out@example.com", "employee", pw, nil, nil)
+	_ = ceoID
+	_ = monID
+
+	ceoTok := e.login("ceo@example.com", pw)
+	monTok := e.login("mon@example.com", pw)
+	leadTok := e.login("lead@example.com", pw)
+	emp1Tok := e.login("emp1@example.com", pw)
+	emp2Tok := e.login("emp2@example.com", pw)
+	_ = outID
+
+	// 1. Lead allowed as project pm_id; POST /projects/{id}/end + permissions + BAD_STATE + note max
+	code, pResp, raw := e.req("POST", "/api/v1/projects", ceoTok, map[string]any{
+		"name":        "Lead Led Project",
+		"description": "Tests lead PM & end",
+		"pm_id":       leadID,
+		"start":       "2026-01-01",
+		"end":         "2026-12-31",
+		"priority":    "high",
+		"member_ids":  []int64{emp1ID, emp2ID, emp3ID},
+	})
+	if code != 201 {
+		t.Fatalf("create project with lead pm_id failed (%d): %s", code, string(raw))
+	}
+	var proj map[string]any
+	_ = json.Unmarshal(pResp.Data, &proj)
+	pid := int64(proj["id"].(float64))
+
+	// 2. Task comments mentions: CEO creates task assigned to emp1, emp1 comments mentioning emp2 + self + outsider
+	code, tResp, raw := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/tasks", pid), ceoTok, map[string]any{
+		"title":       "Verify comment mentions",
+		"description": "Needs review",
+		"assignee_id": emp1ID,
+		"priority":    "high",
+	})
+	if code != 201 {
+		t.Fatalf("create task failed (%d): %s", code, string(raw))
+	}
+	var taskObj map[string]any
+	_ = json.Unmarshal(tResp.Data, &taskObj)
+	tid := int64(taskObj["id"].(float64))
+
+	code, c1Resp, raw := e.req("POST", fmt.Sprintf("/api/v1/tasks/%d/comments", tid), emp1Tok, map[string]any{
+		"body":     "Ping @emp2 please check",
+		"mentions": []int64{emp2ID, emp1ID, outID, emp2ID},
+	})
+	if code != 201 {
+		t.Fatalf("create comment with mentions failed (%d): %s", code, string(raw))
+	}
+	var c1 map[string]any
+	_ = json.Unmarshal(c1Resp.Data, &c1)
+	c1Mentions, _ := c1["mentions"].([]any)
+	if len(c1Mentions) != 1 || int64(c1Mentions[0].(float64)) != emp2ID {
+		t.Fatalf("expected sanitized mentions=[%d], got %v", emp2ID, c1["mentions"])
+	}
+
+	// Comment with only self/outsider mentions omits mentions cleanly
+	code, c2Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/tasks/%d/comments", tid), emp2Tok, map[string]any{
+		"body":     "Plain reply",
+		"mentions": []int64{emp2ID, outID},
+	})
+	if code != 201 {
+		t.Fatalf("create plain comment failed: %d", code)
+	}
+	var c2 map[string]any
+	_ = json.Unmarshal(c2Resp.Data, &c2)
+	if _, hasM := c2["mentions"]; hasM {
+		t.Fatalf("expected empty filtered mentions omitted from POST response, got %v", c2["mentions"])
+	}
+
+	code, clResp, _ := e.req("GET", fmt.Sprintf("/api/v1/tasks/%d/comments", tid), emp1Tok, nil)
+	if code != 200 {
+		t.Fatalf("GET comments failed: %d", code)
+	}
+	var comments []map[string]any
+	_ = json.Unmarshal(clResp.Data, &comments)
+	if len(comments) != 2 || len(comments[0]["mentions"].([]any)) != 1 || comments[1]["mentions"] != nil {
+		t.Fatalf("unexpected GET comments mentions shapes: %v", comments)
+	}
+
+	// Verify notifications from c1 (created by emp1):
+	// emp2 -> 1x task_mention, 0x task_comment; lead/emp3/ceo -> 1x task_comment (plus c2 added later); emp1 -> 0 from c1!
+	checkCount := func(uid int64, kind string) int {
+		var n int
+		_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user_id = ? AND task_id = ? AND kind = ?`, uid, tid, kind).Scan(&n)
+		return n
+	}
+	if checkCount(emp2ID, "task_mention") != 1 || checkCount(emp2ID, "task_comment") != 0 {
+		t.Fatalf("expected emp2 to have 1 task_mention and 0 task_comment, got mention=%d comment=%d",
+			checkCount(emp2ID, "task_mention"), checkCount(emp2ID, "task_comment"))
+	}
+	// lead, emp3, ceo should have 2 task_comment (c1 + c2), emp1 has 1 (only from c2)
+	if checkCount(leadID, "task_comment") != 2 || checkCount(emp3ID, "task_comment") != 2 || checkCount(ceoID, "task_comment") != 2 || checkCount(emp1ID, "task_comment") != 1 {
+		t.Fatalf("unexpected task_comment recipient counts: lead=%d emp3=%d ceo=%d emp1=%d",
+			checkCount(leadID, "task_comment"), checkCount(emp3ID, "task_comment"), checkCount(ceoID, "task_comment"), checkCount(emp1ID, "task_comment"))
+	}
+
+	// End project: employee member -> 403; note > 300 -> 422; monitor -> 200 + event; repeat -> 409 BAD_STATE
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/projects/%d/end", pid), emp1Tok, map[string]any{})
+	if code != 403 {
+		t.Fatalf("expected 403 ending project as member employee, got %d", code)
+	}
+	code, endNoteErr, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/end", pid), monTok, map[string]any{"note": strings.Repeat("a", 301)})
+	if code != 422 || endNoteErr.Errors["note"] == nil {
+		t.Fatalf("expected 422 on note > 300 runes, got code=%d errs=%v", code, endNoteErr.Errors)
+	}
+	code, endResp, raw := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/end", pid), monTok, map[string]any{"note": "All milestones completed"})
+	if code != 200 {
+		t.Fatalf("monitor POST /projects/%d/end failed (%d): %s", pid, code, string(raw))
+	}
+	var endedProj map[string]any
+	_ = json.Unmarshal(endResp.Data, &endedProj)
+	if endedProj["state"] != "done" {
+		t.Fatalf("expected state=done, got %v", endedProj["state"])
+	}
+	code, dupEndErr, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/end", pid), ceoTok, nil)
+	if code != 409 || dupEndErr.Code != "BAD_STATE" {
+		t.Fatalf("expected 409 BAD_STATE ending already done project, got code=%d err=%q", code, dupEndErr.Code)
+	}
+
+	// Empty body POST /projects/{id}/end as lead PM works on a fresh project
+	code, p2Resp, _ := e.req("POST", "/api/v1/projects", ceoTok, map[string]any{
+		"name": "Second Project", "description": "Empty end test", "pm_id": leadID, "start": "2026-02-01", "end": "2026-06-01", "member_ids": []int64{},
+	})
+	var p2 map[string]any
+	_ = json.Unmarshal(p2Resp.Data, &p2)
+	p2ID := int64(p2["id"].(float64))
+	code, _, raw = e.req("POST", fmt.Sprintf("/api/v1/projects/%d/end", p2ID), leadTok, nil)
+	if code != 200 {
+		t.Fatalf("lead PM empty body POST /projects/%d/end failed (%d): %s", p2ID, code, string(raw))
+	}
+
+	// 3. Chat mute + chat_message preference + real push skipping
+	pkey := fmt.Sprintf("p-%d", pid)
+
+	// Invalid mute durations -> 422 on "for"
+	for _, badBody := range []map[string]any{
+		{},
+		{"for": "2h"},
+		{"for": 123},
+	} {
+		code, mErr, _ := e.req("PUT", fmt.Sprintf("/api/v1/chats/%s/mute", pkey), emp1Tok, badBody)
+		if code != 422 || mErr.Errors["for"] == nil {
+			t.Fatalf("expected 422 on for for %v, got code=%d errs=%v", badBody, code, mErr.Errors)
+		}
+	}
+	// Non-member -> 404
+	code, _, _ = e.req("PUT", fmt.Sprintf("/api/v1/chats/%s/mute", pkey), e.login("out@example.com", pw), map[string]any{"for": "8h"})
+	if code != 404 {
+		t.Fatalf("expected 404 mute for non-member, got %d", code)
+	}
+
+	// 8h mute -> muted: {until: ...}
+	code, mu8Resp, raw := e.req("PUT", fmt.Sprintf("/api/v1/chats/%s/mute", pkey), emp1Tok, map[string]any{"for": "8h"})
+	if code != 200 {
+		t.Fatalf("mute 8h failed (%d): %s", code, string(raw))
+	}
+	var mu8Conv map[string]any
+	_ = json.Unmarshal(mu8Resp.Data, &mu8Conv)
+	mu8, ok := mu8Conv["muted"].(map[string]any)
+	if !ok || mu8["until"] == nil || mu8["until"] == "" {
+		t.Fatalf("expected muted.until for 8h mute, got %v", mu8Conv["muted"])
+	}
+
+	// always mute -> muted: {} (no until)
+	code, muAlwaysResp, _ := e.req("PUT", fmt.Sprintf("/api/v1/chats/%s/mute", pkey), emp1Tok, map[string]any{"for": "always"})
+	var muAlwaysConv map[string]any
+	_ = json.Unmarshal(muAlwaysResp.Data, &muAlwaysConv)
+	muAlways, ok := muAlwaysConv["muted"].(map[string]any)
+	if code != 200 || !ok || len(muAlways) != 0 {
+		t.Fatalf("expected muted: {} for always mute, got code=%d muted=%v", code, muAlwaysConv["muted"])
+	}
+
+	// Subscribe emp1 (muted always), emp2 (chat_message=false), and emp3 (active push!)
+	seedSub := func(uid int64, path string) {
+		k, _ := ecdh.P256().GenerateKey(rand.Reader)
+		p256 := base64.RawURLEncoding.EncodeToString(k.PublicKey().Bytes())
+		authBytes := make([]byte, 16)
+		_, _ = rand.Read(authBytes)
+		authSec := base64.RawURLEncoding.EncodeToString(authBytes)
+		nowStr := dbx.FormatDBTime(time.Now().UTC())
+		_, insErr := e.db.ExecContext(context.Background(), `
+			INSERT INTO push_subscriptions (user_id, endpoint_hash, endpoint, p256dh, auth, device, created_at, last_used_at)
+			VALUES (?, ?, ?, ?, ?, 'Chrome', ?, ?)
+		`, uid, "hash-"+path, pushSink.URL+path, p256, authSec, nowStr, nowStr)
+		if insErr != nil {
+			t.Fatalf("seed push sub %s failed: %v", path, insErr)
+		}
+	}
+	seedSub(emp1ID, "/sub/emp1")
+	seedSub(emp2ID, "/sub/emp2")
+	seedSub(emp3ID, "/sub/emp3")
+
+	// emp2 disables chat_message push preference
+	code, prefResp, raw := e.req("PUT", "/api/v1/notifications/preferences", emp2Tok, map[string]any{
+		"chat_message": false,
+		"task_mention": true,
+	})
+	if code != 200 {
+		t.Fatalf("PUT notifications/preferences with chat_message failed (%d): %s", code, string(raw))
+	}
+	var prefs map[string]bool
+	_ = json.Unmarshal(prefResp.Data, &prefs)
+	if prefs["chat_message"] || !prefs["task_mention"] {
+		t.Fatalf("unexpected saved preferences: %v", prefs)
+	}
+
+	// lead sends chat message mentioning emp1 (emp1 is muted -> gets mention push only; emp2 has chat_message=false -> 0 pushes; emp3 gets chat_message push!)
+	code, _, raw = e.req("POST", fmt.Sprintf("/api/v1/chats/%s/messages", pkey), leadTok, map[string]any{
+		"body":     "Hello everyone @emp1",
+		"mentions": []int64{emp1ID},
+	})
+	if code != 201 {
+		t.Fatalf("send chat message failed (%d): %s", code, string(raw))
+	}
+
+	// Wait briefly for background push workers (up to 1.5s)
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		pushMu.Lock()
+		h1, h3 := pushHits["/sub/emp1"], pushHits["/sub/emp3"]
+		pushMu.Unlock()
+		if h1 >= 1 && h3 >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Give any stray worker delivery a moment to settle
+	time.Sleep(100 * time.Millisecond)
+	pushMu.Lock()
+	h1, h2, h3 := pushHits["/sub/emp1"], pushHits["/sub/emp2"], pushHits["/sub/emp3"]
+	pushMu.Unlock()
+	if h1 != 1 || h2 != 0 || h3 != 1 {
+		t.Fatalf("expected push hits emp1=1 (mention only while muted), emp2=0 (chat_message=false), emp3=1, got emp1=%d emp2=%d emp3=%d", h1, h2, h3)
+	}
+
+	// Confirm unread STILL counts for muted emp1 in GET /chats while muted!
+	_, convsResp, _ := e.req("GET", "/api/v1/chats", emp1Tok, nil)
+	var convList []map[string]any
+	_ = json.Unmarshal(convsResp.Data, &convList)
+	foundMutedProj := false
+	for _, c := range convList {
+		if c["key"] == pkey {
+			foundMutedProj = true
+			if int(c["unread"].(float64)) != 1 || c["muted"] == nil {
+				t.Fatalf("expected unread=1 and muted present on %s, got %v", pkey, c)
+			}
+		}
+	}
+	if !foundMutedProj {
+		t.Fatalf("missing %s from emp1 conversations", pkey)
+	}
+
+	// Expired mute omitted automatically, and unmute (`for: null`) clears mute
+	pastStr := dbx.FormatDBTime(time.Now().UTC().Add(-time.Hour))
+	_, _ = e.db.Exec(`UPDATE chat_mutes SET until = ? WHERE chat_key = ? AND user_id = ?`, pastStr, pkey, emp1ID)
+	_, convsExpResp, _ := e.req("GET", "/api/v1/chats", emp1Tok, nil)
+	var convExpList []map[string]any
+	_ = json.Unmarshal(convsExpResp.Data, &convExpList)
+	for _, c := range convExpList {
+		if c["key"] == pkey && c["muted"] != nil {
+			t.Fatalf("expected expired mute omitted, got %v", c["muted"])
+		}
+	}
+
+	code, unmResp, _ := e.req("PUT", fmt.Sprintf("/api/v1/chats/%s/mute", pkey), emp1Tok, map[string]any{"for": nil})
+	var unmConv map[string]any
+	_ = json.Unmarshal(unmResp.Data, &unmConv)
+	if code != 200 || unmConv["muted"] != nil {
+		t.Fatalf("expected muted omitted after unmute null, got code=%d muted=%v", code, unmConv["muted"])
+	}
+}
+
+func TestSearchTeamsAndExactCodes(t *testing.T) {
+	pw := "Password#1234"
+	e := newTestEnv(t)
+
+	_ = e.seedUser("CEO", "ceo@example.com", "ceo", pw, nil, nil)
+	_ = e.seedUser("Monitor", "mon@example.com", "monitor", pw, nil, nil)
+	pmID := e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
+	_ = e.seedUser("Admin", "admin@example.com", "admin", pw, nil, nil)
+	lead1ID := e.seedUser("قائد التصميم", "lead1@example.com", "lead", pw, nil, nil)
+	lead2ID := e.seedUser("قائد الواجهة", "lead2@example.com", "lead", pw, nil, nil)
+	_, _ = e.db.Exec(`UPDATE users SET name_en = 'Design Lead' WHERE id = ?`, lead1ID)
+
+	adminTok := e.login("admin@example.com", pw)
+	ceoTok := e.login("ceo@example.com", pw)
+	monTok := e.login("mon@example.com", pw)
+	pmTok := e.login("pm@example.com", pw)
+
+	// Create 2 named teams + 8 more matching teams to verify cap at 8
+	mkTeam := func(ar, en string, lid *int64) int64 {
+		code, resp, raw := e.req("POST", "/api/v1/admin/teams", adminTok, map[string]any{
+			"name": ar, "name_en": en, "lead_id": lid,
+		})
+		if code != 201 {
+			t.Fatalf("create team %q failed (%d): %s", ar, code, string(raw))
+		}
+		var obj map[string]any
+		_ = json.Unmarshal(resp.Data, &obj)
+		return int64(obj["id"].(float64))
+	}
+	t1ID := mkTeam("فريق التصميم", "Design Team", &lead1ID)
+	t2ID := mkTeam("فريق الواجهة", "Frontend Team", &lead2ID)
+	for i := 3; i <= 10; i++ {
+		mkTeam(fmt.Sprintf("فريق توسع %d", i), fmt.Sprintf("Expansion Team %d", i), nil)
+	}
+
+	emp1ID := e.seedUser("Emp1", "emp1@example.com", "employee", pw, &t1ID, nil)
+	_ = e.seedUser("Emp2", "emp2@example.com", "employee", pw, &t2ID, nil)
+
+	lead1Tok := e.login("lead1@example.com", pw)
+	emp1Tok := e.login("emp1@example.com", pw)
+
+	// CEO, monitor, PM (dept manager), admin see all teams matching "فريق" (capped at 8)
+	for _, tok := range []string{ceoTok, monTok, pmTok, adminTok} {
+		code, resp, _ := e.req("GET", "/api/v1/search?q="+url.QueryEscape("فريق"), tok, nil)
+		if code != 200 {
+			t.Fatalf("search failed: %d", code)
+		}
+		var sr map[string]any
+		_ = json.Unmarshal(resp.Data, &sr)
+		teamCount := 0
+		for _, h := range sr["hits"].([]any) {
+			hm := h.(map[string]any)
+			if hm["kind"] == "team" {
+				teamCount++
+			}
+		}
+		if teamCount != 8 {
+			t.Fatalf("expected 8 team hits (capped) for privileged role, got %d", teamCount)
+		}
+	}
+
+	// English search returns {kind:"team", id, title, title_en, context, context_en}
+	code, desResp, _ := e.req("GET", "/api/v1/search?q=Design", ceoTok, nil)
+	var desObj map[string]any
+	_ = json.Unmarshal(desResp.Data, &desObj)
+	var teamHit map[string]any
+	for _, h := range desObj["hits"].([]any) {
+		hm := h.(map[string]any)
+		if hm["kind"] == "team" && int64(hm["id"].(float64)) == t1ID {
+			teamHit = hm
+		}
+	}
+	if code != 200 || teamHit == nil || teamHit["title"] != "فريق التصميم" || teamHit["title_en"] != "Design Team" ||
+		teamHit["context"] != "قائد التصميم" || teamHit["context_en"] != "Design Lead" {
+		t.Fatalf("unexpected team hit shape: %v", teamHit)
+	}
+
+	// Employee & lead see ONLY their own team (and never another team)
+	for _, tok := range []string{emp1Tok, lead1Tok} {
+		code, rResp, _ := e.req("GET", "/api/v1/search?q="+url.QueryEscape("فريق"), tok, nil)
+		var obj map[string]any
+		_ = json.Unmarshal(rResp.Data, &obj)
+		var gotIDs []int64
+		for _, h := range obj["hits"].([]any) {
+			hm := h.(map[string]any)
+			if hm["kind"] == "team" {
+				gotIDs = append(gotIDs, int64(hm["id"].(float64)))
+			}
+		}
+		if code != 200 || len(gotIDs) != 1 || gotIDs[0] != t1ID {
+			t.Fatalf("expected only own team %d for non-privileged role, got %v", t1ID, gotIDs)
+		}
+		// Searching explicitly for Frontend Team returns zero team hits
+		_, r2Resp, _ := e.req("GET", "/api/v1/search?q=Frontend", tok, nil)
+		var obj2 map[string]any
+		_ = json.Unmarshal(r2Resp.Data, &obj2)
+		for _, h := range obj2["hits"].([]any) {
+			if h.(map[string]any)["kind"] == "team" && int64(h.(map[string]any)["id"].(float64)) == t2ID {
+				t.Fatalf("non-privileged user should not see team %d", t2ID)
+			}
+		}
+	}
+
+	// Exact code search guarantees PRJ-1 / TSK-1 are returned even when >8 tasks match prefix "TSK-1"
+	code, pResp, raw := e.req("POST", "/api/v1/projects", pmTok, map[string]any{
+		"name": "Alpha Project", "description": "Code search", "pm_id": pmID,
+		"start": "2026-01-01", "end": "2026-12-31", "member_ids": []int64{emp1ID},
+	})
+	if code != 201 {
+		t.Fatalf("create project failed (%d): %s", code, string(raw))
+	}
+	var proj map[string]any
+	_ = json.Unmarshal(pResp.Data, &proj)
+	pid := int64(proj["id"].(float64))
+	pCode := proj["code"].(string)
+
+	var firstTaskCode string
+	for i := 1; i <= 12; i++ {
+		title := fmt.Sprintf("Task number %d", i)
+		if i > 1 {
+			title = fmt.Sprintf("Blocked on %s part %d", firstTaskCode, i)
+		}
+		c, tResp, r := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/tasks", pid), pmTok, map[string]any{
+			"title": title, "assignee_id": emp1ID, "priority": "medium",
+		})
+		if c != 201 {
+			t.Fatalf("create task %d failed (%d): %s", i, c, string(r))
+		}
+		if i == 1 {
+			var tm map[string]any
+			_ = json.Unmarshal(tResp.Data, &tm)
+			firstTaskCode = tm["code"].(string)
+		}
+	}
+
+	// Search lowercase exact task code -> firstTaskCode must be present & ranked first despite 11 newer tasks mentioning it in title!
+	code, tSrchResp, _ := e.req("GET", "/api/v1/search?q="+strings.ToLower(firstTaskCode), emp1Tok, nil)
+	var tSrch map[string]any
+	_ = json.Unmarshal(tSrchResp.Data, &tSrch)
+	var gotFirstCode string
+	for _, h := range tSrch["hits"].([]any) {
+		hm := h.(map[string]any)
+		if hm["kind"] == "task" {
+			gotFirstCode = hm["code"].(string)
+			break
+		}
+	}
+	if code != 200 || gotFirstCode != firstTaskCode {
+		t.Fatalf("expected exact code hit %q ranked first, got %q (hits=%v)", firstTaskCode, gotFirstCode, tSrch["hits"])
+	}
+
+	// Search project code "PRJ-1" -> returns project
+	_, pSrchResp, _ := e.req("GET", "/api/v1/search?q="+strings.ToLower(pCode), emp1Tok, nil)
+	var pSrch map[string]any
+	_ = json.Unmarshal(pSrchResp.Data, &pSrch)
+	foundProj := false
+	for _, h := range pSrch["hits"].([]any) {
+		hm := h.(map[string]any)
+		if hm["kind"] == "project" && hm["code"] == pCode {
+			foundProj = true
+		}
+	}
+	if !foundProj {
+		t.Fatalf("expected project %q hit when searching exact code", pCode)
+	}
+}

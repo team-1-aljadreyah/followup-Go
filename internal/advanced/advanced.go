@@ -33,7 +33,7 @@ var StaffRoles = []string{"pm", "monitor", "lead", "employee", "admin"}
 var RoleColors = []string{"todo", "progress", "review", "testing", "done", "new"}
 
 var NotificationKinds = []string{
-	"task_assigned", "task_status", "task_comment", "task_due_changed",
+	"task_assigned", "task_status", "task_comment", "task_mention", "task_due_changed",
 	"task_due_soon", "task_overdue", "approval_requested", "approval_decided",
 	"project_added", "project_pm", "project_plan", "announcement",
 	"bug_reported", "bug_assigned", "bug_status", "bug_late",
