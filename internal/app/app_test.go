@@ -2049,6 +2049,6 @@ func TestChatReactionsHideDeleteSharedAndGifs(t *testing.T) {
 
 }
 
-    }
+   
 
 
