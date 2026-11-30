@@ -101,6 +101,16 @@ func (d *DB) EnsureChatExtensions(ctx context.Context) error {
 		}
 	}
 
+	err = d.QueryRowContext(ctx, `SELECT factors FROM ratings LIMIT 1`).Scan(&dummy)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "unknown column") || strings.Contains(msg, "no such column") {
+			if _, aerr := d.ExecContext(ctx, `ALTER TABLE ratings ADD COLUMN factors TEXT NULL`); aerr != nil && !isDuplicateColErr(aerr) {
+				return fmt.Errorf("add ratings.factors: %w", aerr)
+			}
+		}
+	}
+
 	if d.IsSQLite() {
 		for _, stmt := range []string{
 			`CREATE TABLE IF NOT EXISTS message_reactions (
@@ -125,6 +135,13 @@ func (d *DB) EnsureChatExtensions(ctx context.Context) error {
 				until TEXT,
 				updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
 				UNIQUE(chat_key, user_id)
+			)`,
+			`CREATE TABLE IF NOT EXISTS project_notes (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+				author_id INTEGER NOT NULL REFERENCES users(id),
+				body TEXT NOT NULL,
+				created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 			)`,
 		} {
 			if _, err := d.ExecContext(ctx, stmt); err != nil {
@@ -168,6 +185,18 @@ func (d *DB) EnsureChatExtensions(ctx context.Context) error {
 			UNIQUE KEY chat_mutes_chat_key_user_id_unique (chat_key, user_id),
 			KEY chat_mutes_user_id_index (user_id),
 			CONSTRAINT chat_mutes_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS project_notes (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			project_id bigint(20) unsigned NOT NULL,
+			author_id bigint(20) unsigned NOT NULL,
+			body text NOT NULL,
+			created_at timestamp NOT NULL DEFAULT current_timestamp(),
+			PRIMARY KEY (id),
+			KEY project_notes_project_id_id_index (project_id, id),
+			KEY project_notes_author_id_foreign (author_id),
+			CONSTRAINT project_notes_author_id_foreign FOREIGN KEY (author_id) REFERENCES users (id),
+			CONSTRAINT project_notes_project_id_foreign FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 	} {
 		if _, err := d.ExecContext(ctx, stmt); err != nil {

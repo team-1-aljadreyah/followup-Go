@@ -88,6 +88,20 @@ func TestNotificationAndChatPayloads(t *testing.T) {
 	if pTeamJoin["url"] != "/teams/7" {
 		t.Fatalf("expected team_joined push url /teams/7, got %v", pTeamJoin["url"])
 	}
+
+	// rating_given formats team & person titles and routes cleanly
+	pRatingTeam := svc.buildNotificationPayload(15, recEn, "rating_given", actor, nil, nil, nil, nil, ptrI64(7), nil, "", "", "", map[string]any{
+		"score": "5", "team_name": "فريق التصميم", "team_name_en": "Design Team",
+	})
+	if pRatingTeam["url"] != "/teams/7" || !strings.Contains(pRatingTeam["title"].(string), "★ 5/5") {
+		t.Fatalf("unexpected team rating_given payload: %v", pRatingTeam)
+	}
+	pRatingPerson := svc.buildNotificationPayload(16, recAr, "rating_given", actor, nil, nil, nil, nil, nil, nil, "", "", "", map[string]any{
+		"score": "4", "person_id": int64(9), "person_name": "نور",
+	})
+	if pRatingPerson["url"] != "/performance/9#ratings" || !strings.Contains(pRatingPerson["body"].(string), "نور") {
+		t.Fatalf("unexpected person rating_given payload: %v", pRatingPerson)
+	}
 }
 
 func TestBatchQueueAndConcurrentDeliveryAndGoneCleanup(t *testing.T) {

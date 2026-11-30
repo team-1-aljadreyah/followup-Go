@@ -42,6 +42,11 @@ func New(db *dbx.DB, cfg config.Config, auditSvc *audit.Service, notifSvc *notif
 	return &Service{db: db, cfg: cfg, audit: auditSvc, notifications: notifSvc, advanced: advSvc}
 }
 
+type ratingFactor struct {
+	Type  string `json:"type"`
+	Score int    `json:"score"`
+}
+
 type ratingRow struct {
 	id            int64
 	subjectType   string
@@ -49,6 +54,7 @@ type ratingRow struct {
 	raterID       int64
 	score         int
 	reasonType    string
+	factors       []ratingFactor
 	reason        string
 	projectID     *int64
 	projectName   *string
@@ -66,6 +72,10 @@ func (r ratingRow) toJSON() map[string]any {
 	if r.periodFrom != nil && r.periodTo != nil {
 		period = map[string]any{"from": *r.periodFrom, "to": *r.periodTo}
 	}
+	var factors any
+	if len(r.factors) > 0 {
+		factors = r.factors
+	}
 	return store.CleanMap(map[string]any{
 		"id":              r.id,
 		"subject_type":    r.subjectType,
@@ -73,6 +83,7 @@ func (r ratingRow) toJSON() map[string]any {
 		"rater_id":        r.raterID,
 		"score":           r.score,
 		"reason_type":     r.reasonType,
+		"factors":         factors,
 		"reason":          r.reason,
 		"project_id":      r.projectID,
 		"project_name":    r.projectName,
@@ -298,7 +309,7 @@ func (s *Service) HandleList(subjectType string) http.HandlerFunc {
 			return
 		}
 		rows, err := s.db.QueryContext(r.Context(), `
-			SELECT id, subject_type, subject_id, rater_id, score, reason_type, reason, project_id, project_name, project_name_en, period_from, period_to, private, created_at, edited_at, edited_by
+			SELECT id, subject_type, subject_id, rater_id, score, reason_type, factors, reason, project_id, project_name, project_name_en, period_from, period_to, private, created_at, edited_at, edited_by
 			FROM ratings WHERE subject_type = ? AND subject_id = ? ORDER BY created_at DESC, id DESC
 		`, subjectType, sid)
 		if err != nil {
@@ -359,9 +370,9 @@ func (s *Service) HandleCreate(subjectType string) http.HandlerFunc {
 			privInt = 1
 		}
 		res, err := s.db.ExecContext(r.Context(), `
-			INSERT INTO ratings (subject_type, subject_id, rater_id, score, reason_type, reason, project_id, project_name, project_name_en, period_from, period_to, private, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, subjectType, sid, u.ID, prep.score, prep.reasonType, prep.reason, prep.projectID, prep.projectName, prep.projectNameEn, prep.periodFrom, prep.periodTo, privInt, nowStr)
+			INSERT INTO ratings (subject_type, subject_id, rater_id, score, reason_type, factors, reason, project_id, project_name, project_name_en, period_from, period_to, private, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, subjectType, sid, u.ID, prep.score, prep.reasonType, prep.factorsJSON, prep.reason, prep.projectID, prep.projectName, prep.projectNameEn, prep.periodFrom, prep.periodTo, privInt, nowStr)
 		if err != nil {
 			httpx.HandleErr(w, r, err)
 			return
@@ -369,11 +380,12 @@ func (s *Service) HandleCreate(subjectType string) http.HandlerFunc {
 		rid, _ := res.LastInsertId()
 		rt := ratingRow{
 			id: rid, subjectType: subjectType, subjectID: sid, raterID: u.ID,
-			score: prep.score, reasonType: prep.reasonType, reason: prep.reason,
+			score: prep.score, reasonType: prep.reasonType, factors: prep.factors, reason: prep.reason,
 			projectID: prep.projectID, projectName: prep.projectName, projectNameEn: prep.projectNameEn,
 			periodFrom: prep.periodFrom, periodTo: prep.periodTo, private: prep.private, createdAt: &now,
 		}
 		s.tell(r.Context(), rt, sc, u.ID)
+		s.tellCEO(r.Context(), rt, sc, u)
 		httpx.Success(w, rt.toJSON(), http.StatusCreated)
 	}
 }
@@ -422,9 +434,9 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		privInt = 1
 	}
 	_, err = s.db.ExecContext(r.Context(), `
-		UPDATE ratings SET score = ?, reason_type = ?, reason = ?, project_id = ?, project_name = ?, project_name_en = ?, period_from = ?, period_to = ?, private = ?, edited_at = ?, edited_by = ?
+		UPDATE ratings SET score = ?, reason_type = ?, factors = ?, reason = ?, project_id = ?, project_name = ?, project_name_en = ?, period_from = ?, period_to = ?, private = ?, edited_at = ?, edited_by = ?
 		WHERE id = ?
-	`, prep.score, prep.reasonType, prep.reason, prep.projectID, prep.projectName, prep.projectNameEn, prep.periodFrom, prep.periodTo, privInt, nowStr, editedBy, rt.id)
+	`, prep.score, prep.reasonType, prep.factorsJSON, prep.reason, prep.projectID, prep.projectName, prep.projectNameEn, prep.periodFrom, prep.periodTo, privInt, nowStr, editedBy, rt.id)
 	if err != nil {
 		httpx.HandleErr(w, r, err)
 		return
@@ -457,6 +469,7 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	rt.score = prep.score
 	rt.reasonType = prep.reasonType
+	rt.factors = prep.factors
 	rt.reason = prep.reason
 	rt.projectID = prep.projectID
 	rt.projectName = prep.projectName
@@ -558,7 +571,7 @@ func (s *Service) subjectAccess(ctx context.Context, u *store.User, subjectType 
 
 func (s *Service) ratingForOrFail(ctx context.Context, u *store.User, id int64) (ratingRow, subjectCtx, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, subject_type, subject_id, rater_id, score, reason_type, reason, project_id, project_name, project_name_en, period_from, period_to, private, created_at, edited_at, edited_by
+		SELECT id, subject_type, subject_id, rater_id, score, reason_type, factors, reason, project_id, project_name, project_name_en, period_from, period_to, private, created_at, edited_at, edited_by
 		FROM ratings WHERE id = ?
 	`, id)
 	rt, err := scanRating(row)
@@ -575,6 +588,8 @@ func (s *Service) ratingForOrFail(ctx context.Context, u *store.User, id int64) 
 type preparedRating struct {
 	score         int
 	reasonType    string
+	factors       []ratingFactor
+	factorsJSON   *string
 	reason        string
 	projectID     *int64
 	projectName   *string
@@ -587,17 +602,70 @@ type preparedRating struct {
 func (s *Service) validatePrepare(ctx context.Context, u *store.User, input map[string]any) (preparedRating, error) {
 	var out preparedRating
 	errs := map[string]string{}
-	sc, okSc := toIntStrict(input["score"])
-	if !okSc || sc < 1 || sc > 5 {
-		errs["score"] = "api.ratings.score_invalid"
+	if rawFactors, hasFactors := input["factors"]; hasFactors && rawFactors != nil {
+		arr, okArr := rawFactors.([]any)
+		if !okArr || len(arr) == 0 {
+			errs["factors"] = "api.ratings.factors_empty"
+		} else if len(arr) > len(ReasonTypes) {
+			errs["factors"] = "api.ratings.factors_type_invalid"
+		} else {
+			seenTypes := map[string]bool{}
+			factors := make([]ratingFactor, 0, len(arr))
+			badType := false
+			badScore := false
+			sum := 0
+			for _, item := range arr {
+				m, okM := item.(map[string]any)
+				if !okM {
+					badType = true
+					break
+				}
+				ft := strVal(m["type"])
+				if !store.UserHasRole(ft, ReasonTypes) || seenTypes[ft] {
+					badType = true
+					break
+				}
+				seenTypes[ft] = true
+				fs, okFS := toIntStrict(m["score"])
+				if !okFS || fs < 1 || fs > 5 {
+					badScore = true
+					break
+				}
+				sum += fs
+				factors = append(factors, ratingFactor{Type: ft, Score: fs})
+			}
+			if badType {
+				errs["factors"] = "api.ratings.factors_type_invalid"
+			} else if badScore {
+				errs["factors"] = "api.ratings.factors_score_invalid"
+			} else {
+				avg := int(math.Round(float64(sum) / float64(len(factors))))
+				if avg < 1 {
+					avg = 1
+				} else if avg > 5 {
+					avg = 5
+				}
+				out.score = avg
+				out.reasonType = factors[0].Type
+				out.factors = factors
+				b, _ := json.Marshal(factors)
+				js := string(b)
+				out.factorsJSON = &js
+			}
+		}
 	} else {
-		out.score = sc
-	}
-	rt := strVal(input["reason_type"])
-	if !store.UserHasRole(rt, ReasonTypes) {
-		errs["reason_type"] = "api.ratings.reason_type_invalid"
-	} else {
-		out.reasonType = rt
+		sc, okSc := toIntStrict(input["score"])
+		if !okSc || sc < 1 || sc > 5 {
+			errs["score"] = "api.ratings.score_invalid"
+		} else {
+			out.score = sc
+		}
+		rt := strVal(input["reason_type"])
+		if !store.UserHasRole(rt, ReasonTypes) {
+			errs["reason_type"] = "api.ratings.reason_type_invalid"
+		} else {
+			out.reasonType = rt
+		}
 	}
 	rs := strings.TrimSpace(strVal(input["reason"]))
 	if rs == "" {
@@ -673,6 +741,59 @@ func (s *Service) tell(ctx context.Context, rt ratingRow, sc subjectCtx, actorID
 	}
 }
 
+func (s *Service) tellCEO(ctx context.Context, rt ratingRow, sc subjectCtx, rater *store.User) {
+	if rater == nil || rater.Role != "monitor" {
+		return
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM users WHERE active = 1 AND role = 'ceo'`)
+	if err != nil {
+		return
+	}
+	var ceoIDs []int64
+	for rows.Next() {
+		var cid int64
+		if rows.Scan(&cid) == nil {
+			ceoIDs = append(ceoIDs, cid)
+		}
+	}
+	_ = rows.Close()
+	if len(ceoIDs) == 0 {
+		return
+	}
+
+	var parts []string
+	if len(rt.factors) > 0 {
+		for _, f := range rt.factors {
+			parts = append(parts, fmt.Sprintf("%s:%d", f.Type, f.Score))
+		}
+	} else {
+		parts = append(parts, fmt.Sprintf("%s:%d", rt.reasonType, rt.score))
+	}
+	d := map[string]any{
+		"score":   strconv.Itoa(rt.score),
+		"note":    support.TruncateRunes(rt.reason, 140),
+		"factors": strings.Join(parts, ","),
+	}
+	if sc.team != nil {
+		d["team_name"] = sc.team.Name
+		if sc.team.NameEn != nil && *sc.team.NameEn != "" {
+			d["team_name_en"] = *sc.team.NameEn
+		}
+		s.notifications.Notify(ctx, ceoIDs, "rating_given", notifications.About{
+			ActorID: &rater.ID, TeamID: &sc.team.ID, Data: d,
+		})
+	} else if sc.person != nil {
+		d["person_id"] = sc.person.ID
+		d["person_name"] = sc.person.Name
+		if sc.person.NameEn != nil && *sc.person.NameEn != "" {
+			d["person_name_en"] = *sc.person.NameEn
+		}
+		s.notifications.Notify(ctx, ceoIDs, "rating_given", notifications.About{
+			ActorID: &rater.ID, Data: d,
+		})
+	}
+}
+
 func summarize(list []ratingRow) map[string]any {
 	since := time.Now().UTC().AddDate(0, 0, -90)
 	var recent, before []ratingRow
@@ -687,7 +808,15 @@ func summarize(list []ratingRow) map[string]any {
 		} else {
 			before = append(before, r)
 		}
-		if _, ok := byType[r.reasonType]; ok {
+		if len(r.factors) > 0 {
+			seen := map[string]bool{}
+			for _, f := range r.factors {
+				if _, ok := byType[f.Type]; ok && !seen[f.Type] {
+					byType[f.Type]++
+					seen[f.Type] = true
+				}
+			}
+		} else if _, ok := byType[r.reasonType]; ok {
 			byType[r.reasonType]++
 		}
 		if r.score >= 1 && r.score <= 5 {
@@ -769,7 +898,7 @@ func (s *Service) findTeam(ctx context.Context, id int64) *store.Team {
 func (s *Service) loadRatingsGrouped(ctx context.Context, subjectType string) map[int64][]ratingRow {
 	out := map[int64][]ratingRow{}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, subject_type, subject_id, rater_id, score, reason_type, reason, project_id, project_name, project_name_en, period_from, period_to, private, created_at, edited_at, edited_by
+		SELECT id, subject_type, subject_id, rater_id, score, reason_type, factors, reason, project_id, project_name, project_name_en, period_from, period_to, private, created_at, edited_at, edited_by
 		FROM ratings WHERE subject_type = ? ORDER BY created_at DESC, id DESC
 	`, subjectType)
 	if err != nil {
@@ -789,11 +918,14 @@ type scanner interface{ Scan(dest ...any) error }
 func scanRating(sc scanner) (ratingRow, error) {
 	var r ratingRow
 	var pid, eby sql.NullInt64
-	var pn, pne sql.NullString
+	var factorsRaw, pn, pne sql.NullString
 	var pfRaw, ptRaw, crRaw, edRaw any
 	var privInt int
-	if err := sc.Scan(&r.id, &r.subjectType, &r.subjectID, &r.raterID, &r.score, &r.reasonType, &r.reason, &pid, &pn, &pne, &pfRaw, &ptRaw, &privInt, &crRaw, &edRaw, &eby); err != nil {
+	if err := sc.Scan(&r.id, &r.subjectType, &r.subjectID, &r.raterID, &r.score, &r.reasonType, &factorsRaw, &r.reason, &pid, &pn, &pne, &pfRaw, &ptRaw, &privInt, &crRaw, &edRaw, &eby); err != nil {
 		return r, err
+	}
+	if factorsRaw.Valid && strings.TrimSpace(factorsRaw.String) != "" {
+		_ = json.Unmarshal([]byte(factorsRaw.String), &r.factors)
 	}
 	if pid.Valid {
 		v := pid.Int64

@@ -592,6 +592,129 @@ func (s *Service) HandleEnd(w http.ResponseWriter, r *http.Request) {
 	httpx.Success(w, updated.ToJSON())
 }
 
+func (s *Service) HandleNotes(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	id, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if _, err := access.ProjectForOrFail(r.Context(), s.db, u, id); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, project_id, author_id, body, created_at
+		FROM project_notes
+		WHERE project_id = ?
+		ORDER BY id ASC
+	`, id)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var nid, pid, aid int64
+		var body string
+		var createdRaw any
+		if rows.Scan(&nid, &pid, &aid, &body, &createdRaw) == nil {
+			out = append(out, map[string]any{
+				"id":         nid,
+				"project_id": pid,
+				"author_id":  aid,
+				"body":       body,
+				"created_at": store.IsoTime(dbx.ParseTime(createdRaw)),
+			})
+		}
+	}
+	httpx.Success(w, out)
+}
+
+func (s *Service) HandleAddNote(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	id, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	p, err := access.ProjectForOrFail(r.Context(), s.db, u, id)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if !u.IsCEO() && u.Role != "monitor" {
+		httpx.HandleErr(w, r, httpx.ErrForbidden("api.projects.closing_note_forbidden"))
+		return
+	}
+	if p.State != "done" {
+		httpx.HandleErr(w, r, httpx.ErrConflict("api.projects.closing_note_done_only"))
+		return
+	}
+	body, err := httpx.DecodeMap(r)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	text := strings.TrimSpace(strVal(body["body"]))
+	if text == "" {
+		httpx.HandleErr(w, r, httpx.ErrValidation("body", "api.projects.closing_note_required"))
+		return
+	}
+	if support.RuneLen(text) > 2000 {
+		httpx.HandleErr(w, r, httpx.ErrValidation("body", "api.projects.closing_note_max"))
+		return
+	}
+
+	nowStr := dbx.FormatDBTime(time.Now().UTC())
+	res, err := s.db.ExecContext(r.Context(), `
+		INSERT INTO project_notes (project_id, author_id, body, created_at)
+		VALUES (?, ?, ?, ?)
+	`, p.ID, u.ID, text, nowStr)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	noteID, _ := res.LastInsertId()
+	httpx.Success(w, map[string]any{
+		"id":         noteID,
+		"project_id": p.ID,
+		"author_id":  u.ID,
+		"body":       text,
+		"created_at": store.IsoTime(dbx.ParseTimeString(nowStr)),
+	}, http.StatusCreated)
+}
+
+func (s *Service) HandleDeleteNote(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	noteID, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	var projectID, authorID int64
+	qerr := s.db.QueryRowContext(r.Context(), `SELECT project_id, author_id FROM project_notes WHERE id = ?`, noteID).Scan(&projectID, &authorID)
+	if qerr != nil {
+		httpx.HandleErr(w, r, httpx.ErrNotFound("api.projects.closing_note_not_found"))
+		return
+	}
+	p, err := access.LoadProject(r.Context(), s.db, projectID)
+	if err != nil || p == nil || !access.CanSeeProject(u, p) {
+		httpx.HandleErr(w, r, httpx.ErrNotFound("api.projects.closing_note_not_found"))
+		return
+	}
+	if authorID != u.ID && !u.IsCEO() {
+		httpx.HandleErr(w, r, httpx.ErrForbidden("api.projects.closing_note_delete_forbidden"))
+		return
+	}
+	if _, err := s.db.ExecContext(r.Context(), `DELETE FROM project_notes WHERE id = ?`, noteID); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	httpx.Success(w, nil)
+}
+
 func (s *Service) HandleSaveStatuses(w http.ResponseWriter, r *http.Request) {
 	u := httpx.UserFrom(r.Context())
 	id, err := httpx.URLInt64(r, "id")

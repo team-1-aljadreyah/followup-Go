@@ -996,6 +996,26 @@ func notificationTitleAndBody(kind string, d map[string]any, who, chatKind, chat
 			return fmt.Sprintf("تقييم فريق · ★ %s/5", score), fmt.Sprintf("%s قيّم «%s» (%s من 5)", who, tname, score)
 		}
 		return fmt.Sprintf("Team rating · ★ %s/5", score), fmt.Sprintf("%s rated \"%s\" (%s of 5)", who, tname, score)
+	case "rating_given":
+		score := orDash(fmt.Sprint(d["score"]))
+		if tn := strVal(d["team_name"]); tn != "" {
+			tname := tn
+			if !ar && strVal(d["team_name_en"]) != "" {
+				tname = strVal(d["team_name_en"])
+			}
+			if ar {
+				return fmt.Sprintf("تقييم فريق جديد · ★ %s/5", score), fmt.Sprintf("%s قيّم «%s» (%s من 5)", who, tname, score)
+			}
+			return fmt.Sprintf("Team rated · ★ %s/5", score), fmt.Sprintf("%s rated \"%s\" (%s of 5)", who, tname, score)
+		}
+		pname := orDash(strVal(d["person_name"]))
+		if !ar && strVal(d["person_name_en"]) != "" {
+			pname = strVal(d["person_name_en"])
+		}
+		if ar {
+			return fmt.Sprintf("تقييم جديد · ★ %s/5", score), fmt.Sprintf("%s قيّم %s (%s من 5)", who, pname, score)
+		}
+		return fmt.Sprintf("Quick rating · ★ %s/5", score), fmt.Sprintf("%s rated %s (%s of 5)", who, pname, score)
 	case "birthday_soon", "birthday_today":
 		name := orDash(strVal(d["person_name"]))
 		if !ar && strVal(d["person_name_en"]) != "" {
@@ -1087,6 +1107,14 @@ func notificationURL(rec *store.User, kind string, d map[string]any, projectID, 
 	}
 	if (kind == "team_rated" || kind == "team_joined") && teamID != nil {
 		return fmt.Sprintf("/teams/%d", *teamID)
+	}
+	if kind == "rating_given" {
+		if teamID != nil {
+			return fmt.Sprintf("/teams/%d", *teamID)
+		}
+		if pid := strVal(fmt.Sprint(d["person_id"])); pid != "" && pid != "<nil>" {
+			return fmt.Sprintf("/performance/%s#ratings", pid)
+		}
 	}
 	if projectID != nil {
 		return fmt.Sprintf("/projects/%d", *projectID)

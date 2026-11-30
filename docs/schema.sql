@@ -687,6 +687,20 @@ CREATE TABLE `project_events` (
   CONSTRAINT `project_events_project_id_foreign` FOREIGN KEY (`project_id`) REFERENCES `projects` (`id`)
 ) ENGINE=InnoDB AUTO_INCREMENT=15 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+DROP TABLE IF EXISTS `project_notes`;
+CREATE TABLE `project_notes` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `project_id` bigint(20) unsigned NOT NULL,
+  `author_id` bigint(20) unsigned NOT NULL,
+  `body` text NOT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `project_notes_project_id_id_index` (`project_id`,`id`),
+  KEY `project_notes_author_id_foreign` (`author_id`),
+  CONSTRAINT `project_notes_author_id_foreign` FOREIGN KEY (`author_id`) REFERENCES `users` (`id`),
+  CONSTRAINT `project_notes_project_id_foreign` FOREIGN KEY (`project_id`) REFERENCES `projects` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 DROP TABLE IF EXISTS `project_github_settings`;
 CREATE TABLE `project_github_settings` (
   `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
@@ -816,6 +830,7 @@ CREATE TABLE `ratings` (
   `rater_id` bigint(20) unsigned NOT NULL,
   `score` tinyint(3) unsigned NOT NULL,
   `reason_type` varchar(32) NOT NULL,
+  `factors` text DEFAULT NULL,
   `reason` text NOT NULL,
   `project_id` bigint(20) unsigned DEFAULT NULL,
   `project_name` varchar(160) DEFAULT NULL,

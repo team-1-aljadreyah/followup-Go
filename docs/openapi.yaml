@@ -315,6 +315,23 @@ paths:
       summary: Mark a project as done (project PM, monitor or CEO)
       parameters: [{ $ref: '#/components/parameters/IdParam' }]
       responses: { '200': { description: Project }, '403': { description: Forbidden }, '404': { description: Not found }, '409': { description: Already done (BAD_STATE) }, '422': { description: Invalid note } }
+  /projects/{id}/notes:
+    get:
+      tags: [Projects]
+      summary: Closing notes for a project (oldest first)
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses: { '200': { description: 'ProjectNote[]' }, '404': { description: Not found } }
+    post:
+      tags: [Projects]
+      summary: Add a closing note to a completed project (monitor or CEO)
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses: { '201': { description: ProjectNote }, '403': { description: Forbidden }, '404': { description: Not found }, '409': { description: Project not done (BAD_STATE) }, '422': { description: Invalid body } }
+  /project-notes/{id}:
+    delete:
+      tags: [Projects]
+      summary: Delete a project closing note (author or CEO)
+      parameters: [{ $ref: '#/components/parameters/IdParam' }]
+      responses: { '200': { description: Deleted }, '403': { description: Forbidden }, '404': { description: Not found } }
   /projects/{id}/statuses:
     put:
       tags: [Projects]

@@ -39,7 +39,7 @@ var NotificationKinds = []string{
 	"bug_reported", "bug_assigned", "bug_status", "bug_late",
 	"chat_mention", "dependency_done", "review_final", "team_joined",
 	"account_locked", "github_pr_merged", "note_sent", "note_answered",
-	"team_rated", "person_rated", "birthday_soon", "birthday_today",
+	"team_rated", "person_rated", "rating_given", "birthday_soon", "birthday_today",
 }
 
 var RequiredNotificationKinds = map[string]bool{

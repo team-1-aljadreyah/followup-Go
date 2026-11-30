@@ -278,7 +278,7 @@ func runDeploymentCheck(ctx context.Context, cfg config.Config, db *dbx.DB) int 
 	requiredTables := []string{
 		"users", "teams", "personal_access_tokens", "auth_sessions", "login_security",
 		"app_settings", "advanced_settings", "projects", "project_members", "project_statuses",
-		"project_phases", "sprints", "tasks", "task_dependencies", "task_approvals", "bugs",
+		"project_phases", "project_notes", "sprints", "tasks", "task_dependencies", "task_approvals", "bugs",
 		"attachments", "avatars", "announcements", "chat_groups", "direct_conversations",
 		"messages", "message_reactions", "message_hidden", "chat_reads", "chat_mutes", "notifications", "push_subscriptions", "performance_reviews",
 		"monitor_notes", "ratings", "celebrations", "trial_teams", "audit_logs",

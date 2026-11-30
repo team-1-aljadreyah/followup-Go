@@ -203,6 +203,13 @@ var sqliteStatements = []string{
 		note TEXT,
 		at TEXT NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS project_notes (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+		author_id INTEGER NOT NULL REFERENCES users(id),
+		body TEXT NOT NULL,
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
 	`CREATE TABLE IF NOT EXISTS project_templates (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		name TEXT NOT NULL UNIQUE,
@@ -506,6 +513,7 @@ var sqliteStatements = []string{
 		rater_id INTEGER NOT NULL REFERENCES users(id),
 		score INTEGER NOT NULL,
 		reason_type TEXT NOT NULL,
+		factors TEXT,
 		reason TEXT NOT NULL,
 		project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
 		project_name TEXT,

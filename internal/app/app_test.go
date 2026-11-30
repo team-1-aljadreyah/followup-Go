@@ -2624,3 +2624,309 @@ func TestSearchTeamsAndExactCodes(t *testing.T) {
 		t.Fatalf("expected project %q hit when searching exact code", pCode)
 	}
 }
+
+func TestCompletedProjectNotesAndClosingPDFsAndMultiFactorRatings(t *testing.T) {
+	pw := "Password#1234"
+	e := newTestEnv(t)
+
+	_ = e.seedUser("CEO", "ceo@example.com", "ceo", pw, nil, nil)
+	monID := e.seedUser("Monitor", "mon@example.com", "monitor", pw, nil, nil)
+	pmID := e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
+	leadID := e.seedUser("Lead", "lead@example.com", "lead", pw, nil, nil)
+	empID := e.seedUser("Emp", "emp@example.com", "employee", pw, nil, nil)
+	_ = e.seedUser("Admin", "admin@example.com", "admin", pw, nil, nil)
+	_ = e.seedUser("Outsider", "out@example.com", "employee", pw, nil, nil)
+
+	adminTok := e.login("admin@example.com", pw)
+	ceoTok := e.login("ceo@example.com", pw)
+	monTok := e.login("mon@example.com", pw)
+	pmTok := e.login("pm@example.com", pw)
+	empTok := e.login("emp@example.com", pw)
+	outTok := e.login("out@example.com", pw)
+
+	// Create team for ratings tests
+	code, tmResp, _ := e.req("POST", "/api/v1/admin/teams", adminTok, map[string]any{
+		"name": "فريق الجودة", "name_en": "Quality Team", "lead_id": leadID,
+	})
+	if code != 201 {
+		t.Fatalf("create team failed: %d", code)
+	}
+	var tm map[string]any
+	_ = json.Unmarshal(tmResp.Data, &tm)
+	teamID := int64(tm["id"].(float64))
+
+	// Create active project
+	code, pResp, raw := e.req("POST", "/api/v1/projects", ceoTok, map[string]any{
+		"name": "Closing Project", "description": "Testing done notes & PDFs", "pm_id": pmID,
+		"start": "2026-01-01", "end": "2026-12-31", "member_ids": []int64{empID},
+	})
+	if code != 201 {
+		t.Fatalf("create project failed (%d): %s", code, string(raw))
+	}
+	var proj map[string]any
+	_ = json.Unmarshal(pResp.Data, &proj)
+	pid := int64(proj["id"].(float64))
+
+	// Part 1: Closing notes & PDFs on completed project
+	// Active project -> monitor gets 409 BAD_STATE; pm gets 403
+	code, activeNoteErr, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/notes", pid), monTok, map[string]any{"body": "Too early"})
+	if code != 409 || activeNoteErr.Code != "BAD_STATE" {
+		t.Fatalf("expected 409 BAD_STATE on active project note, got code=%d err=%q", code, activeNoteErr.Code)
+	}
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/projects/%d/notes", pid), pmTok, map[string]any{"body": "PM cannot"})
+	if code != 403 {
+		t.Fatalf("expected 403 for PM adding closing note, got %d", code)
+	}
+
+	// End project -> done
+	code, _, raw = e.req("POST", fmt.Sprintf("/api/v1/projects/%d/end", pid), monTok, map[string]any{"note": "Ready to close"})
+	if code != 200 {
+		t.Fatalf("end project failed (%d): %s", code, string(raw))
+	}
+
+	// Monitor and CEO can still upload PDF attachments to the done project!
+	for _, who := range []struct {
+		name string
+		tok  string
+	}{{"monitor", monTok}, {"ceo", ceoTok}} {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, _ := mw.CreateFormFile("file", who.name+"-closing.pdf")
+		_, _ = fw.Write([]byte("%PDF-1.4\nclosing doc"))
+		_ = mw.Close()
+		req, _ := http.NewRequest("POST", fmt.Sprintf("%s/api/v1/projects/%d/attachments", e.srv.URL, pid), &buf)
+		req.Header.Set("Authorization", "Bearer "+who.tok)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		res, err := http.DefaultClient.Do(req)
+		if err != nil || res.StatusCode != 201 {
+			t.Fatalf("expected %s to upload PDF to done project (201), got err=%v res=%v", who.name, err, res)
+		}
+		res.Body.Close()
+	}
+
+	// Body validation (empty / > 2000 runes -> 422 on body)
+	for _, badBody := range []string{"   ", strings.Repeat("n", 2001)} {
+		code, bErr, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/notes", pid), monTok, map[string]any{"body": badBody})
+		if code != 422 || bErr.Errors["body"] == nil {
+			t.Fatalf("expected 422 on body, got code=%d errs=%v", code, bErr.Errors)
+		}
+	}
+
+	// Monitor adds note 1 & note 2; CEO adds note 3
+	code, n1Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/notes", pid), monTok, map[string]any{"body": "  First closing note  "})
+	if code != 201 {
+		t.Fatalf("POST note 1 failed: %d", code)
+	}
+	var n1 map[string]any
+	_ = json.Unmarshal(n1Resp.Data, &n1)
+	n1ID := int64(n1["id"].(float64))
+	if n1["body"] != "First closing note" || int64(n1["author_id"].(float64)) != monID {
+		t.Fatalf("unexpected note 1 shape: %v", n1)
+	}
+	_, n2Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/notes", pid), monTok, map[string]any{"body": "Second closing note"})
+	var n2 map[string]any
+	_ = json.Unmarshal(n2Resp.Data, &n2)
+	n2ID := int64(n2["id"].(float64))
+	_, n3Resp, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/notes", pid), ceoTok, map[string]any{"body": "CEO closing note"})
+	var n3 map[string]any
+	_ = json.Unmarshal(n3Resp.Data, &n3)
+	n3ID := int64(n3["id"].(float64))
+
+	// GET notes: oldest first for members; outsider -> 404
+	code, _, _ = e.req("GET", fmt.Sprintf("/api/v1/projects/%d/notes", pid), outTok, nil)
+	if code != 404 {
+		t.Fatalf("expected 404 notes for outsider, got %d", code)
+	}
+	code, notesResp, _ := e.req("GET", fmt.Sprintf("/api/v1/projects/%d/notes", pid), empTok, nil)
+	var notesList []map[string]any
+	_ = json.Unmarshal(notesResp.Data, &notesList)
+	if code != 200 || len(notesList) != 3 || int64(notesList[0]["id"].(float64)) != n1ID || int64(notesList[2]["id"].(float64)) != n3ID {
+		t.Fatalf("expected 3 notes oldest-first, got %v", notesList)
+	}
+
+	// Delete permissions: emp -> 403; outsider -> 404; monitor cannot delete CEO's note -> 403; monitor deletes own note -> 200; CEO deletes monitor's remaining note -> 200
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/project-notes/%d", n1ID), empTok, nil)
+	if code != 403 {
+		t.Fatalf("expected 403 deleting closing note as emp, got %d", code)
+	}
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/project-notes/%d", n1ID), outTok, nil)
+	if code != 404 {
+		t.Fatalf("expected 404 deleting closing note as outsider, got %d", code)
+	}
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/project-notes/%d", n3ID), monTok, nil)
+	if code != 403 {
+		t.Fatalf("expected 403 deleting CEO note as monitor, got %d", code)
+	}
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/project-notes/%d", n1ID), monTok, nil)
+	if code != 200 {
+		t.Fatalf("expected 200 deleting own note as monitor, got %d", code)
+	}
+	code, _, _ = e.req("DELETE", fmt.Sprintf("/api/v1/project-notes/%d", n2ID), ceoTok, nil)
+	if code != 200 {
+		t.Fatalf("expected 200 deleting monitor note as CEO, got %d", code)
+	}
+
+	// Part 2: Quick ratings with factors + summary + rating_given
+	// Invalid factors -> 422 on "factors"
+	badFactorPayloads := []any{
+		[]any{},
+		[]any{
+			map[string]any{"type": "quality", "score": 5},
+			map[string]any{"type": "deadlines", "score": 4},
+			map[string]any{"type": "teamwork", "score": 4},
+			map[string]any{"type": "attitude", "score": 4},
+			map[string]any{"type": "incident", "score": 4},
+			map[string]any{"type": "other", "score": 4},
+			map[string]any{"type": "quality", "score": 4},
+		},
+		[]any{map[string]any{"type": "quality", "score": 5}, map[string]any{"type": "quality", "score": 3}},
+		[]any{map[string]any{"type": "bogus", "score": 5}},
+		[]any{map[string]any{"type": "quality", "score": 3.5}},
+		[]any{map[string]any{"type": "quality", "score": 6}},
+	}
+	for _, bf := range badFactorPayloads {
+		code, rErr, _ := e.req("POST", fmt.Sprintf("/api/v1/teams/%d/ratings", teamID), monTok, map[string]any{
+			"factors": bf, "reason": "Test validation",
+		})
+		if code != 422 || rErr.Errors["factors"] == nil {
+			t.Fatalf("expected 422 on factors for %v, got code=%d errs=%v", bf, code, rErr.Errors)
+		}
+	}
+
+	// Legacy rating without factors omits "factors"
+	code, legResp, raw := e.req("POST", fmt.Sprintf("/api/v1/teams/%d/ratings", teamID), ceoTok, map[string]any{
+		"score": 4, "reason_type": "teamwork", "reason": "Legacy path",
+	})
+	if code != 201 {
+		t.Fatalf("legacy rating failed (%d): %s", code, string(raw))
+	}
+	var legMap map[string]any
+	_ = json.Unmarshal(legResp.Data, &legMap)
+	if _, hasF := legMap["factors"]; hasF {
+		t.Fatalf("expected legacy rating without factors to omit 'factors', got %v", legMap["factors"])
+	}
+
+	// Monitor creates private team rating with factors (5, 4 -> avg 4.5 -> rounded 5, first type quality), omitting standalone score/reason_type!
+	code, fResp, raw := e.req("POST", fmt.Sprintf("/api/v1/teams/%d/ratings", teamID), monTok, map[string]any{
+		"factors": []map[string]any{
+			{"type": "quality", "score": 5},
+			{"type": "deadlines", "score": 4},
+		},
+		"reason":  "Great delivery despite tight schedule",
+		"private": true,
+	})
+	if code != 201 {
+		t.Fatalf("multi-factor team rating failed (%d): %s", code, string(raw))
+	}
+	var fRating map[string]any
+	_ = json.Unmarshal(fRatingBytes(fResp.Data), &fRating)
+	if int(fRating["score"].(float64)) != 5 || fRating["reason_type"] != "quality" || len(fRating["factors"].([]any)) != 2 {
+		t.Fatalf("unexpected computed score/reason_type/factors: %v", fRating)
+	}
+	rID := int64(fRating["id"].(float64))
+
+	// Check CEO notifications: rating_given sent for monitor's PRIVATE rating with team_id, factors="quality:5,deadlines:4", team_name/team_name_en!
+	_, ceoNotifsResp, _ := e.req("GET", "/api/v1/notifications", ceoTok, nil)
+	var ceoNotifs []map[string]any
+	_ = json.Unmarshal(ceoNotifsResp.Data, &ceoNotifs)
+	var gotTeamNotif map[string]any
+	for _, n := range ceoNotifs {
+		if n["kind"] == "rating_given" {
+			gotTeamNotif = n
+			break
+		}
+	}
+	if gotTeamNotif == nil || gotTeamNotif["team_id"] == nil || int64(gotTeamNotif["team_id"].(float64)) != teamID {
+		t.Fatalf("expected rating_given notification with team_id=%d, got %v", teamID, ceoNotifs)
+	}
+	ntData := gotTeamNotif["data"].(map[string]any)
+	if ntData["score"] != "5" || ntData["factors"] != "quality:5,deadlines:4" || ntData["team_name"] != "فريق الجودة" || ntData["team_name_en"] != "Quality Team" {
+		t.Fatalf("unexpected team rating_given notification data: %v", ntData)
+	}
+
+	// Summary by_type counts each factor once (quality=1, deadlines=1, teamwork=1 from legacy)
+	_, sumResp, _ := e.req("GET", "/api/v1/teams/ratings/summary", ceoTok, nil)
+	var sums []map[string]any
+	_ = json.Unmarshal(sumResp.Data, &sums)
+	byType := sums[0]["ratings"].(map[string]any)["by_type"].(map[string]any)
+	if int(byType["quality"].(float64)) != 1 || int(byType["deadlines"].(float64)) != 1 || int(byType["teamwork"].(float64)) != 1 {
+		t.Fatalf("expected by_type quality=1 deadlines=1 teamwork=1, got %v", byType)
+	}
+
+	// Monitor creates person rating with factors -> CEO gets rating_given with person_id, person_name, factors
+	code, prResp, raw := e.req("POST", fmt.Sprintf("/api/v1/people/%d/ratings", empID), monTok, map[string]any{
+		"factors": []map[string]any{
+			{"type": "attitude", "score": 3},
+			{"type": "incident", "score": 5},
+		},
+		"reason": "Handled incident calmly",
+	})
+	if code != 201 {
+		t.Fatalf("person multi-factor rating failed (%d): %s", code, string(raw))
+	}
+	var prObj map[string]any
+	_ = json.Unmarshal(prResp.Data, &prObj)
+	if int(prObj["score"].(float64)) != 4 || prObj["reason_type"] != "attitude" {
+		t.Fatalf("expected person rating score=4 reason_type=attitude, got %v", prObj)
+	}
+
+	_, ceoNotifs2Resp, _ := e.req("GET", "/api/v1/notifications", ceoTok, nil)
+	var ceoNotifs2 []map[string]any
+	_ = json.Unmarshal(ceoNotifs2Resp.Data, &ceoNotifs2)
+	var gotPersonNotif map[string]any
+	for _, n := range ceoNotifs2 {
+		if n["kind"] == "rating_given" && n["team_id"] == nil {
+			gotPersonNotif = n
+			break
+		}
+	}
+	if gotPersonNotif == nil {
+		t.Fatalf("expected person rating_given notification for CEO, got %v", ceoNotifs2)
+	}
+	npData := gotPersonNotif["data"].(map[string]any)
+	if int64(npData["person_id"].(float64)) != empID || npData["person_name"] != "Emp" || npData["factors"] != "attitude:3,incident:5" {
+		t.Fatalf("unexpected person rating_given data: %v", npData)
+	}
+
+	// PATCH rating updates factors, score, reason_type cleanly and does NOT emit another rating_given
+	code, updResp, raw := e.req("PATCH", fmt.Sprintf("/api/v1/ratings/%d", rID), monTok, map[string]any{
+		"factors": []map[string]any{
+			{"type": "teamwork", "score": 2},
+			{"type": "quality", "score": 2},
+		},
+		"reason":  "Updated factors",
+		"private": true,
+	})
+	if code != 200 {
+		t.Fatalf("PATCH rating failed (%d): %s", code, string(raw))
+	}
+	var updObj map[string]any
+	_ = json.Unmarshal(updResp.Data, &updObj)
+	if int(updObj["score"].(float64)) != 2 || updObj["reason_type"] != "teamwork" || len(updObj["factors"].([]any)) != 2 {
+		t.Fatalf("unexpected updated rating shape: %v", updObj)
+	}
+
+	// CEO turns off rating_given preference -> accepted 200, and subsequent rating skips notification
+	code, prefResp, raw := e.req("PUT", "/api/v1/notifications/preferences", ceoTok, map[string]any{"rating_given": false})
+	if code != 200 {
+		t.Fatalf("PUT notifications/preferences rating_given=false failed (%d): %s", code, string(raw))
+	}
+	var prefs map[string]bool
+	_ = json.Unmarshal(prefResp.Data, &prefs)
+	if prefs["rating_given"] != false {
+		t.Fatalf("expected rating_given=false saved, got %v", prefs)
+	}
+
+	var beforeCnt int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE kind = 'rating_given'`).Scan(&beforeCnt)
+	_, _, _ = e.req("POST", fmt.Sprintf("/api/v1/people/%d/ratings", empID), monTok, map[string]any{
+		"score": 5, "reason_type": "other", "reason": "Should respect CEO opt-out",
+	})
+	var afterCnt int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE kind = 'rating_given'`).Scan(&afterCnt)
+	if afterCnt != beforeCnt {
+		t.Fatalf("expected rating_given preference=false to suppress notification, before=%d after=%d", beforeCnt, afterCnt)
+	}
+}
+
+func fRatingBytes(b json.RawMessage) []byte { return b }
