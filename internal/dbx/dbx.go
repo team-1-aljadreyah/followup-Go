@@ -111,6 +111,20 @@ func (d *DB) EnsureChatExtensions(ctx context.Context) error {
 		}
 	}
 
+	err = d.QueryRowContext(ctx, `SELECT user_id FROM trial_members LIMIT 1`).Scan(&dummy)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "unknown column") || strings.Contains(msg, "no such column") {
+			ddl := `ALTER TABLE trial_members ADD COLUMN user_id bigint(20) unsigned NULL DEFAULT NULL`
+			if d.IsSQLite() {
+				ddl = `ALTER TABLE trial_members ADD COLUMN user_id INTEGER`
+			}
+			if _, aerr := d.ExecContext(ctx, ddl); aerr != nil && !isDuplicateColErr(aerr) {
+				return fmt.Errorf("add trial_members.user_id: %w", aerr)
+			}
+		}
+	}
+
 	if d.IsSQLite() {
 		for _, stmt := range []string{
 			`CREATE TABLE IF NOT EXISTS message_reactions (

@@ -2929,4 +2929,100 @@ func TestCompletedProjectNotesAndClosingPDFsAndMultiFactorRatings(t *testing.T) 
 	}
 }
 
+func TestTrialTeamExistingEmployees(t *testing.T) {
+	pw := "Password#1234"
+	e := newTestEnv(t)
+
+	ceoID := e.seedUser("CEO", "ceo@example.com", "ceo", pw, nil, nil)
+	adminID := e.seedUser("Admin", "admin@example.com", "admin", pw, nil, nil)
+	monID := e.seedUser("Monitor", "mon@example.com", "monitor", pw, nil, nil)
+	empID := e.seedUser("سارة علي", "sara@example.com", "employee", pw, nil, nil)
+	inactID := e.seedUser("Inactive", "off@example.com", "employee", pw, nil, nil)
+
+	_, _ = e.db.Exec(`UPDATE users SET title = 'Senior QA', phone = '+9647700001122' WHERE id = ?`, empID)
+	_, _ = e.db.Exec(`UPDATE users SET active = 0 WHERE id = ?`, inactID)
+
+	monTok := e.login("mon@example.com", pw)
+	empTok := e.login("sara@example.com", pw)
+
+	code, tResp, raw := e.req("POST", "/api/v1/trials", monTok, map[string]any{
+		"name": "QA Candidates", "started_on": "2026-11-01",
+	})
+	if code != 201 {
+		t.Fatalf("create trial team failed (%d): %s", code, string(raw))
+	}
+	var team map[string]any
+	_ = json.Unmarshal(tResp.Data, &team)
+	tid := int64(team["id"].(float64))
+
+	// Invalid user_id candidates -> 422 on user_id (ceo, admin, self, inactive, missing)
+	for _, badUID := range []int64{ceoID, adminID, monID, inactID, 999999} {
+		code, uErr, _ := e.req("POST", fmt.Sprintf("/api/v1/trials/%d/members", tid), monTok, map[string]any{"user_id": badUID})
+		if code != 422 || uErr.Errors["user_id"] == nil {
+			t.Fatalf("expected 422 on user_id for %d, got code=%d errs=%v", badUID, code, uErr.Errors)
+		}
+	}
+
+	// Add existing employee -> copies account fields, ignores body text, returns user_id
+	code, mResp, raw := e.req("POST", fmt.Sprintf("/api/v1/trials/%d/members", tid), monTok, map[string]any{
+		"user_id":   empID,
+		"name":      "Ignored Name",
+		"specialty": "Ignored Specialty",
+		"phone":     "000",
+		"email":     "ignored@example.com",
+		"joined_on": "2026-11-01",
+	})
+	if code != 201 {
+		t.Fatalf("add existing employee failed (%d): %s", code, string(raw))
+	}
+	var mObj map[string]any
+	_ = json.Unmarshal(mResp.Data, &mObj)
+	if int64(mObj["user_id"].(float64)) != empID || mObj["name"] != "سارة علي" || mObj["specialty"] != "Senior QA" ||
+		mObj["phone"] != "+9647700001122" || mObj["email"] != "sara@example.com" || mObj["joined_on"] != "2026-11-01" {
+		t.Fatalf("unexpected linked trial member object: %v", mObj)
+	}
+
+	// Duplicate employee on same trial team -> 422 on user_id
+	code, dupErr, _ := e.req("POST", fmt.Sprintf("/api/v1/trials/%d/members", tid), monTok, map[string]any{"user_id": empID})
+	if code != 422 || dupErr.Errors["user_id"] == nil {
+		t.Fatalf("expected 422 on duplicate user_id, got code=%d errs=%v", code, dupErr.Errors)
+	}
+
+	// New person without user_id still works & omits user_id
+	code, newResp, raw := e.req("POST", fmt.Sprintf("/api/v1/trials/%d/members", tid), monTok, map[string]any{
+		"name": "External Candidate", "specialty": "UI/UX", "email": "EXT@EXAMPLE.COM",
+	})
+	if code != 201 {
+		t.Fatalf("add external trial member failed (%d): %s", code, string(raw))
+	}
+	var newObj map[string]any
+	_ = json.Unmarshal(newResp.Data, &newObj)
+	if _, hasUID := newObj["user_id"]; hasUID || newObj["email"] != "ext@example.com" {
+		t.Fatalf("unexpected external trial member object: %v", newObj)
+	}
+
+	// Detail GET returns both members with/without user_id accurately
+	code, detResp, _ := e.req("GET", fmt.Sprintf("/api/v1/trials/%d", tid), monTok, nil)
+	if code != 200 {
+		t.Fatalf("GET trial detail failed: %d", code)
+	}
+	var det map[string]any
+	_ = json.Unmarshal(detResp.Data, &det)
+	mems := det["members"].([]any)
+	if len(mems) != 2 || int64(mems[0].(map[string]any)["user_id"].(float64)) != empID || mems[1].(map[string]any)["user_id"] != nil {
+		t.Fatalf("unexpected trial detail members: %v", mems)
+	}
+
+	// Employee received 0 notifications and still cannot see trials (403)
+	var notifCnt int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE user_id = ?`, empID).Scan(&notifCnt)
+	if notifCnt != 0 {
+		t.Fatalf("expected 0 notifications for trial-linked employee, got %d", notifCnt)
+	}
+	code, _, _ = e.req("GET", "/api/v1/trials", empTok, nil)
+	if code != 403 {
+		t.Fatalf("expected 403 for employee accessing /trials, got %d", code)
+	}
+}
+
 func fRatingBytes(b json.RawMessage) []byte { return b }

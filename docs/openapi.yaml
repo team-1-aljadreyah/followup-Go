@@ -874,8 +874,9 @@ paths:
   /trials/{id}/members:
     post:
       tags: [Trials]
+      summary: Add a new person or link an existing active employee (user_id) to a trial team
       parameters: [{ $ref: '#/components/parameters/IdParam' }]
-      responses: { '201': { description: TrialMember } }
+      responses: { '201': { description: TrialMember }, '422': { description: Validation error } }
   /trials/members/{id}:
     patch:
       tags: [Trials]

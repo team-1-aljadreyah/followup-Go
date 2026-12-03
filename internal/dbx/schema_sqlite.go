@@ -611,6 +611,7 @@ var sqliteStatements = []string{
 	`CREATE TABLE IF NOT EXISTS trial_members (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		team_id INTEGER NOT NULL REFERENCES trial_teams(id) ON DELETE CASCADE,
+		user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
 		name TEXT NOT NULL,
 		specialty TEXT NOT NULL,
 		phone TEXT,

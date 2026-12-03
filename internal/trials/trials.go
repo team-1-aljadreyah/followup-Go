@@ -54,6 +54,7 @@ func (t teamRow) toJSON() map[string]any {
 type memberRow struct {
 	id        int64
 	teamID    int64
+	userID    *int64
 	name      string
 	specialty string
 	phone     *string
@@ -67,6 +68,7 @@ func (m memberRow) toJSON() map[string]any {
 	return store.CleanMap(map[string]any{
 		"id":         m.id,
 		"team_id":    m.teamID,
+		"user_id":    m.userID,
 		"name":       m.name,
 		"specialty":  m.specialty,
 		"phone":      m.phone,
@@ -371,25 +373,65 @@ func (s *Service) HandleAddMember(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
-	name, err := checkMemberName(input["name"])
-	if err != nil {
-		httpx.HandleErr(w, r, err)
-		return
-	}
-	spec, err := checkSpecialty(input["specialty"])
-	if err != nil {
-		httpx.HandleErr(w, r, err)
-		return
-	}
-	phone, err := checkPhone(input)
-	if err != nil {
-		httpx.HandleErr(w, r, err)
-		return
-	}
-	email, err := checkEmail(input)
-	if err != nil {
-		httpx.HandleErr(w, r, err)
-		return
+	var userID *int64
+	var name, spec string
+	var phone, email *string
+	if rawUID, hasUID := input["user_id"]; hasUID && rawUID != nil {
+		uid, okUID := toInt64Strict(rawUID)
+		if !okUID || uid <= 0 {
+			httpx.HandleErr(w, r, httpx.ErrValidation("user_id", "api.trials.user_invalid"))
+			return
+		}
+		cand, _ := store.FindUserByID(r.Context(), s.db, "", uid)
+		var dup int
+		_ = s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM trial_members WHERE team_id = ? AND user_id = ?`, t.id, uid).Scan(&dup)
+		if cand != nil && dup > 0 {
+			httpx.HandleErr(w, r, httpx.ErrValidation("user_id", "api.trials.user_already_member", map[string]any{"name": cand.Name}))
+			return
+		}
+		if cand == nil || !cand.Active || cand.IsCEO() || cand.Role == "admin" || cand.ID == u.ID {
+			httpx.HandleErr(w, r, httpx.ErrValidation("user_id", "api.trials.user_invalid"))
+			return
+		}
+		userID = &cand.ID
+		name = support.TruncateRunes(strings.TrimSpace(cand.Name), 120)
+		if name == "" {
+			name = "-"
+		}
+		spec = support.TruncateRunes(strings.TrimSpace(cand.Title), 80)
+		if spec == "" {
+			spec = "-"
+		}
+		if cand.Phone != nil {
+			if p := strings.TrimSpace(*cand.Phone); p != "" {
+				tr := support.TruncateRunes(p, 30)
+				phone = &tr
+			}
+		}
+		if em := strings.ToLower(strings.TrimSpace(cand.Email)); em != "" {
+			email = &em
+		}
+	} else {
+		name, err = checkMemberName(input["name"])
+		if err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
+		spec, err = checkSpecialty(input["specialty"])
+		if err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
+		phone, err = checkPhone(input)
+		if err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
+		email, err = checkEmail(input)
+		if err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
 	}
 	joinedPtr, err := checkPastOrToday(input["joined_on"], "joined_on", false)
 	if err != nil {
@@ -402,9 +444,9 @@ func (s *Service) HandleAddMember(w http.ResponseWriter, r *http.Request) {
 	}
 	nowStr := dbx.FormatDBTime(time.Now().UTC())
 	res, err := s.db.ExecContext(r.Context(), `
-		INSERT INTO trial_members (team_id, name, specialty, phone, email, joined_on, decision, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-	`, t.id, name, spec, phone, email, joinedOn, nowStr, nowStr)
+		INSERT INTO trial_members (team_id, user_id, name, specialty, phone, email, joined_on, decision, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+	`, t.id, userID, name, spec, phone, email, joinedOn, nowStr, nowStr)
 	if err != nil {
 		httpx.HandleErr(w, r, err)
 		return
@@ -614,17 +656,22 @@ func (s *Service) loadMemberFor(ctx context.Context, u *store.User, mid int64) (
 		return memberRow{}, httpx.ErrForbidden("api.trials.forbidden")
 	}
 	var m memberRow
+	var uid sql.NullInt64
 	var ph, em sql.NullString
 	var jRaw, crRaw any
 	var createdBy int64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT tm.id, tm.team_id, tm.name, tm.specialty, tm.phone, tm.email, tm.joined_on, tm.decision, tm.created_at, tt.created_by
+		SELECT tm.id, tm.team_id, tm.user_id, tm.name, tm.specialty, tm.phone, tm.email, tm.joined_on, tm.decision, tm.created_at, tt.created_by
 		FROM trial_members tm
 		INNER JOIN trial_teams tt ON tt.id = tm.team_id
 		WHERE tm.id = ?
-	`, mid).Scan(&m.id, &m.teamID, &m.name, &m.specialty, &ph, &em, &jRaw, &m.decision, &crRaw, &createdBy)
+	`, mid).Scan(&m.id, &m.teamID, &uid, &m.name, &m.specialty, &ph, &em, &jRaw, &m.decision, &crRaw, &createdBy)
 	if err != nil || createdBy != u.ID {
 		return m, httpx.ErrNotFound("api.trials.member_not_found")
+	}
+	if uid.Valid && uid.Int64 > 0 {
+		v := uid.Int64
+		m.userID = &v
 	}
 	if ph.Valid && ph.String != "" {
 		v := ph.String
@@ -646,16 +693,21 @@ func (s *Service) loadMembersAndEntries(ctx context.Context, teamIDs []int64) (m
 	eByM := map[int64][]entryRow{}
 	ph, args := dbx.InInt64(teamIDs)
 	mRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
-		SELECT id, team_id, name, specialty, phone, email, joined_on, decision, created_at
+		SELECT id, team_id, user_id, name, specialty, phone, email, joined_on, decision, created_at
 		FROM trial_members WHERE team_id IN (%s) ORDER BY id ASC
 	`, ph), args...)
 	var mIDs []int64
 	if err == nil {
 		for mRows.Next() {
 			var m memberRow
+			var uid sql.NullInt64
 			var phStr, emStr sql.NullString
 			var jRaw, crRaw any
-			if mRows.Scan(&m.id, &m.teamID, &m.name, &m.specialty, &phStr, &emStr, &jRaw, &m.decision, &crRaw) == nil {
+			if mRows.Scan(&m.id, &m.teamID, &uid, &m.name, &m.specialty, &phStr, &emStr, &jRaw, &m.decision, &crRaw) == nil {
+				if uid.Valid && uid.Int64 > 0 {
+					v := uid.Int64
+					m.userID = &v
+				}
 				if phStr.Valid && phStr.String != "" {
 					v := phStr.String
 					m.phone = &v
@@ -827,21 +879,26 @@ func strVal(v any) string {
 }
 
 func toIntStrict(v any) (int, bool) {
+	n, ok := toInt64Strict(v)
+	return int(n), ok
+}
+
+func toInt64Strict(v any) (int64, bool) {
 	switch t := v.(type) {
 	case int:
-		return t, true
+		return int64(t), true
 	case int64:
-		return int(t), true
+		return t, true
 	case float64:
-		if float64(int(t)) == t {
-			return int(t), true
+		if float64(int64(t)) == t {
+			return int64(t), true
 		}
 	case json.Number:
 		if n, err := t.Int64(); err == nil {
-			return int(n), true
+			return n, true
 		}
 	case string:
-		if n, err := strconv.Atoi(strings.TrimSpace(t)); err == nil {
+		if n, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64); err == nil {
 			return n, true
 		}
 	}

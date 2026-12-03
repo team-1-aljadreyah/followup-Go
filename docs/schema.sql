@@ -1019,6 +1019,7 @@ DROP TABLE IF EXISTS `trial_members`;
 CREATE TABLE `trial_members` (
   `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
   `team_id` bigint(20) unsigned NOT NULL,
+  `user_id` bigint(20) unsigned DEFAULT NULL,
   `name` varchar(120) NOT NULL,
   `specialty` varchar(80) NOT NULL,
   `phone` varchar(30) DEFAULT NULL,
@@ -1029,7 +1030,9 @@ CREATE TABLE `trial_members` (
   `updated_at` timestamp NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `trial_members_team_id_index` (`team_id`),
-  CONSTRAINT `trial_members_team_id_foreign` FOREIGN KEY (`team_id`) REFERENCES `trial_teams` (`id`) ON DELETE CASCADE
+  KEY `trial_members_user_id_index` (`user_id`),
+  CONSTRAINT `trial_members_team_id_foreign` FOREIGN KEY (`team_id`) REFERENCES `trial_teams` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `trial_members_user_id_foreign` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 DROP TABLE IF EXISTS `trial_teams`;

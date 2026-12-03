@@ -377,4 +377,6 @@ var messages = map[string]pair{
 	"api.trials.score_invalid":        {"اختر درجة من 1 إلى 5.", "Choose a score from 1 to 5."},
 	"api.trials.text_max":             {"الملاحظة أطول من :max حرف.", "At most :max characters."},
 	"api.trials.entry_empty":          {"اختر درجة أو اكتب ملاحظة.", "Choose a score or write a note."},
+	"api.trials.user_invalid":         {"اختر موظفاً من القائمة.", "Choose an employee from the list."},
+	"api.trials.user_already_member":  {":name في هذا الفريق التجريبي من قبل.", ":name is already on this trial team."},
 }
