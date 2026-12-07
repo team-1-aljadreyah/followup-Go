@@ -152,7 +152,7 @@ func (s *Service) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, httpx.ErrValidation("end", "api.projects.end_required"))
 		return
 	}
-	if err := s.checkFields(r.Context(), input, nil); err != nil {
+	if err := s.checkFields(r.Context(), input, nil, u.Role == "monitor"); err != nil {
 		httpx.HandleErr(w, r, err)
 		return
 	}
@@ -344,7 +344,7 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.checkFields(r.Context(), patch, p); err != nil {
+	if err := s.checkFields(r.Context(), patch, p, false); err != nil {
 		httpx.HandleErr(w, r, err)
 		return
 	}
@@ -358,6 +358,15 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowStr := dbx.FormatDBTime(time.Now().UTC())
+	var addedMemberIDs []int64
+	var pmAuditOld, pmAuditNew string
+	var pmChanged bool
+	var pmRecips []int64
+	var pmNewStr string
+	var planChanged bool
+	var planRecips []int64
+	var planNewEnd string
+
 	err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
 		curMembers := append([]int64{}, p.MemberIDs...)
 		if !containsInt64(curMembers, p.PMID) {
@@ -397,9 +406,7 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 				if !containsInt64(curMembers, nid) {
 					toStr := strconv.FormatInt(nid, 10)
 					_, _ = tx.ExecContext(r.Context(), `INSERT INTO project_events (project_id, actor_id, kind, `+"`to`"+`, at) VALUES (?, ?, 'member_added', ?, ?)`, p.ID, u.ID, toStr, nowStr)
-					s.notifications.Notify(r.Context(), []int64{nid}, "project_added", notifications.About{
-						ActorID: &u.ID, ProjectID: &p.ID, Data: notifications.AboutProject(p.Name, p.NameEn),
-					})
+					addedMemberIDs = append(addedMemberIDs, nid)
 				}
 			}
 			for _, oid := range curMembers {
@@ -423,18 +430,11 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 			_, _ = tx.ExecContext(r.Context(), `INSERT INTO project_events (project_id, actor_id, kind, `+"`from`"+`, `+"`to`"+`, note, at) VALUES (?, ?, 'pm', ?, ?, ?, ?)`,
 				p.ID, u.ID, oldStr, newStr, note, nowStr)
 
-			var oldName, newName string
-			_ = tx.QueryRowContext(r.Context(), `SELECT name FROM users WHERE id = ?`, oldPMID).Scan(&oldName)
-			_ = tx.QueryRowContext(r.Context(), `SELECT name FROM users WHERE id = ?`, pmID).Scan(&newName)
-			s.audit.Log(r.Context(), &u.ID, "project_pm_changed", "project", &p.ID, p.Name, []audit.Change{{Field: "pm", From: &oldName, To: &newName}})
-
-			allRecips := withPM(curMembers, pmID)
-			d := notifications.AboutProject(p.Name, p.NameEn)
-			d["pm_id"] = newStr
-			if note != nil {
-				d["note"] = *note
-			}
-			s.notifications.Notify(r.Context(), allRecips, "project_pm", notifications.About{ActorID: &u.ID, ProjectID: &p.ID, Data: d})
+			_ = tx.QueryRowContext(r.Context(), `SELECT name FROM users WHERE id = ?`, oldPMID).Scan(&pmAuditOld)
+			_ = tx.QueryRowContext(r.Context(), `SELECT name FROM users WHERE id = ?`, pmID).Scan(&pmAuditNew)
+			pmChanged = true
+			pmNewStr = newStr
+			pmRecips = withPM(curMembers, pmID)
 			_, _ = tx.ExecContext(r.Context(), s.db.InsertIgnore()+` INTO project_members (project_id, user_id, created_at) VALUES (?, ?, ?)`, p.ID, pmID, nowStr)
 			p.PMID = pmID
 		}
@@ -452,12 +452,9 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 			toRange := newStart + " → " + newEnd
 			_, _ = tx.ExecContext(r.Context(), `INSERT INTO project_events (project_id, actor_id, kind, `+"`from`"+`, `+"`to`"+`, note, at) VALUES (?, ?, 'dates', ?, ?, ?, ?)`,
 				p.ID, u.ID, fromRange, toRange, note, nowStr)
-			d := notifications.AboutProject(p.Name, p.NameEn)
-			d["due"] = newEnd
-			if note != nil {
-				d["note"] = *note
-			}
-			s.notifications.Notify(r.Context(), curMembers, "project_plan", notifications.About{ActorID: &u.ID, ProjectID: &p.ID, Data: d})
+			planChanged = true
+			planNewEnd = newEnd
+			planRecips = append([]int64{}, curMembers...)
 			p.Start = newStart
 			p.End = newEnd
 		}
@@ -534,6 +531,28 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	access.InvalidateProjectsCache()
+	if len(addedMemberIDs) > 0 {
+		s.notifications.Notify(r.Context(), addedMemberIDs, "project_added", notifications.About{
+			ActorID: &u.ID, ProjectID: &p.ID, Data: notifications.AboutProject(p.Name, p.NameEn),
+		})
+	}
+	if pmChanged {
+		s.audit.Log(r.Context(), &u.ID, "project_pm_changed", "project", &p.ID, p.Name, []audit.Change{{Field: "pm", From: &pmAuditOld, To: &pmAuditNew}})
+		d := notifications.AboutProject(p.Name, p.NameEn)
+		d["pm_id"] = pmNewStr
+		if note != nil {
+			d["note"] = *note
+		}
+		s.notifications.Notify(r.Context(), pmRecips, "project_pm", notifications.About{ActorID: &u.ID, ProjectID: &p.ID, Data: d})
+	}
+	if planChanged {
+		d := notifications.AboutProject(p.Name, p.NameEn)
+		d["due"] = planNewEnd
+		if note != nil {
+			d["note"] = *note
+		}
+		s.notifications.Notify(r.Context(), planRecips, "project_plan", notifications.About{ActorID: &u.ID, ProjectID: &p.ID, Data: d})
+	}
 	updated, _ := access.LoadProject(r.Context(), s.db, id)
 	httpx.Success(w, updated.ToJSON())
 }
@@ -1505,7 +1524,7 @@ func (s *Service) manageable(ctx context.Context, u *store.User, projectID int64
 	return p, nil
 }
 
-func (s *Service) checkFields(ctx context.Context, fields map[string]any, current *access.Project) error {
+func (s *Service) checkFields(ctx context.Context, fields map[string]any, current *access.Project, allowCEO bool) error {
 	if _, ok := fields["name"]; ok {
 		nm := strings.TrimSpace(strVal(fields["name"]))
 		if nm == "" {
@@ -1543,11 +1562,14 @@ func (s *Service) checkFields(ctx context.Context, fields map[string]any, curren
 	}
 	if _, ok := fields["pm_id"]; ok {
 		pmID := toInt64Val(fields["pm_id"])
-		var role string
-		var active int
-		err := s.db.QueryRowContext(ctx, `SELECT role, active FROM users WHERE id = ?`, pmID).Scan(&role, &active)
-		if err != nil || active == 0 || (role != "pm" && role != "lead") {
-			return httpx.ErrValidation("pm_id", "api.projects.pm_invalid")
+		if current == nil || pmID != current.PMID {
+			var role string
+			var active int
+			err := s.db.QueryRowContext(ctx, `SELECT role, active FROM users WHERE id = ?`, pmID).Scan(&role, &active)
+			validRole := role == "pm" || role == "lead" || (allowCEO && role == "ceo")
+			if err != nil || active == 0 || !validRole {
+				return httpx.ErrValidation("pm_id", "api.projects.pm_invalid")
+			}
 		}
 	}
 	if _, ok := fields["member_ids"]; ok {

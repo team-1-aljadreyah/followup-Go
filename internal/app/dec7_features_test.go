@@ -876,6 +876,98 @@ func TestTrialTasksAndDeleteTeam(t *testing.T) {
 	}
 }
 
+func TestMonitorChoosesCEOToLeadNewProject(t *testing.T) {
+	pw := "Password#1234"
+	e := newTestEnv(t)
+
+	ceoID := e.seedUser("CEO", "ceo@example.com", "ceo", pw, nil, nil)
+	ceo2ID := e.seedUser("CEO 2", "ceo2@example.com", "ceo", pw, nil, nil)
+	inactCeoID := e.seedUser("Inactive CEO", "ceoinact@example.com", "ceo", pw, nil, nil)
+	_, _ = e.db.Exec(`UPDATE users SET active = 0 WHERE id = ?`, inactCeoID)
+	pmID := e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
+	monID := e.seedUser("Monitor", "mon@example.com", "monitor", pw, nil, nil)
+	empID := e.seedUser("Emp", "emp@example.com", "employee", pw, nil, nil)
+	_ = monID
+
+	monTok := e.login("mon@example.com", pw)
+	ceoTok := e.login("ceo@example.com", pw)
+
+	// 1. Monitor creates a project led by an active CEO -> 201
+	code, pResp, raw := e.req("POST", "/api/v1/projects", monTok, map[string]any{
+		"name":        "CEO Led Project",
+		"description": "Created by monitor",
+		"pm_id":       ceoID,
+		"start":       "2026-01-01",
+		"end":         "2026-12-31",
+		"member_ids":  []int64{empID},
+	})
+	if code != 201 {
+		t.Fatalf("monitor create project with CEO pm_id failed (%d): %s", code, string(raw))
+	}
+	var proj map[string]any
+	_ = json.Unmarshal(pResp.Data, &proj)
+	pid := int64(proj["id"].(float64))
+	if int64(proj["pm_id"].(float64)) != ceoID {
+		t.Fatalf("expected pm_id=%d, got %v", ceoID, proj["pm_id"])
+	}
+
+	// 2. Monitor cannot choose inactive CEO or employee -> 422 on pm_id
+	for _, badPM := range []int64{inactCeoID, empID} {
+		code, errResp, _ := e.req("POST", "/api/v1/projects", monTok, map[string]any{
+			"name": "Bad PM", "description": "d", "pm_id": badPM, "start": "2026-01-01", "end": "2026-12-31",
+		})
+		if code != 422 || errResp.Errors["pm_id"] == nil {
+			t.Fatalf("expected 422 on pm_id=%d for monitor, got code=%d errs=%v", badPM, code, errResp.Errors)
+		}
+	}
+
+	// 3. CEO creating a project stays pm or lead only -> 422 on pm_id=ceoID
+	code, ceoErr, _ := e.req("POST", "/api/v1/projects", ceoTok, map[string]any{
+		"name": "CEO Self Project", "description": "d", "pm_id": ceoID, "start": "2026-01-01", "end": "2026-12-31",
+	})
+	if code != 422 || ceoErr.Errors["pm_id"] == nil {
+		t.Fatalf("expected 422 when CEO chooses CEO as pm_id, got code=%d errs=%v", code, ceoErr.Errors)
+	}
+
+	// 4. PATCH /projects/:id on CEO-led project without pm_id -> 200
+	code, _, raw = e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", pid), ceoTok, map[string]any{
+		"name": "CEO Led Project Renamed",
+	})
+	if code != 200 {
+		t.Fatalf("PATCH without pm_id on CEO-led project failed (%d): %s", code, string(raw))
+	}
+
+	// 5. PATCH /projects/:id sending the same pm_id (ceoID) -> 200 (skip pm_id check when unchanged)
+	code, _, raw = e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", pid), ceoTok, map[string]any{
+		"name":  "CEO Led Project Same PM",
+		"pm_id": ceoID,
+	})
+	if code != 200 {
+		t.Fatalf("PATCH with unchanged CEO pm_id failed (%d): %s", code, string(raw))
+	}
+
+	// 6. PATCH /projects/:id changing pm_id to another CEO -> 422 on pm_id (PATCH stays pm or lead only)
+	code, patchErr, _ := e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", pid), ceoTok, map[string]any{
+		"pm_id": ceo2ID,
+	})
+	if code != 422 || patchErr.Errors["pm_id"] == nil {
+		t.Fatalf("expected 422 changing pm_id to another CEO on PATCH, got code=%d errs=%v", code, patchErr.Errors)
+	}
+
+	// 7. PATCH /projects/:id changing pm_id to active PM -> 200
+	code, upResp, raw := e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", pid), ceoTok, map[string]any{
+		"pm_id": pmID,
+	})
+	if code != 200 {
+		t.Fatalf("PATCH changing pm_id to PM failed (%d): %s", code, string(raw))
+	}
+	var updated map[string]any
+	_ = json.Unmarshal(upResp.Data, &updated)
+	if int64(updated["pm_id"].(float64)) != pmID {
+		t.Fatalf("expected pm_id=%d after PATCH, got %v", pmID, updated["pm_id"])
+	}
+}
+
 func toInt64List(v any) []int64 {
 	arr, ok := v.([]any)
 	if !ok {
