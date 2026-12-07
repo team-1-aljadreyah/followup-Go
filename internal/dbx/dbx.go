@@ -157,6 +157,25 @@ func (d *DB) EnsureChatExtensions(ctx context.Context) error {
 				body TEXT NOT NULL,
 				created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 			)`,
+			`CREATE TABLE IF NOT EXISTS task_helpers (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				UNIQUE(task_id, user_id)
+			)`,
+			`CREATE TABLE IF NOT EXISTS trial_tasks (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				team_id INTEGER NOT NULL REFERENCES trial_teams(id) ON DELETE CASCADE,
+				title TEXT NOT NULL,
+				note TEXT,
+				member_id INTEGER REFERENCES trial_members(id) ON DELETE SET NULL,
+				due TEXT,
+				status TEXT NOT NULL DEFAULT 'todo',
+				done_at TEXT,
+				created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)`,
 		} {
 			if _, err := d.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("ensure sqlite chat ext table: %w", err)
@@ -211,6 +230,36 @@ func (d *DB) EnsureChatExtensions(ctx context.Context) error {
 			KEY project_notes_author_id_foreign (author_id),
 			CONSTRAINT project_notes_author_id_foreign FOREIGN KEY (author_id) REFERENCES users (id),
 			CONSTRAINT project_notes_project_id_foreign FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS task_helpers (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			task_id bigint(20) unsigned NOT NULL,
+			user_id bigint(20) unsigned NOT NULL,
+			created_at timestamp NOT NULL DEFAULT current_timestamp(),
+			PRIMARY KEY (id),
+			UNIQUE KEY task_helpers_task_id_user_id_unique (task_id, user_id),
+			KEY task_helpers_user_id_index (user_id),
+			CONSTRAINT task_helpers_task_id_foreign FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE,
+			CONSTRAINT task_helpers_user_id_foreign FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+		`CREATE TABLE IF NOT EXISTS trial_tasks (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			team_id bigint(20) unsigned NOT NULL,
+			title varchar(200) NOT NULL,
+			note varchar(1000) DEFAULT NULL,
+			member_id bigint(20) unsigned DEFAULT NULL,
+			due date DEFAULT NULL,
+			status enum('todo','doing','done') NOT NULL DEFAULT 'todo',
+			done_at timestamp NULL DEFAULT NULL,
+			created_by bigint(20) unsigned NOT NULL,
+			created_at timestamp NOT NULL DEFAULT current_timestamp(),
+			PRIMARY KEY (id),
+			KEY trial_tasks_team_id_index (team_id),
+			KEY trial_tasks_member_id_index (member_id),
+			KEY trial_tasks_created_by_foreign (created_by),
+			CONSTRAINT trial_tasks_team_id_foreign FOREIGN KEY (team_id) REFERENCES trial_teams (id) ON DELETE CASCADE,
+			CONSTRAINT trial_tasks_member_id_foreign FOREIGN KEY (member_id) REFERENCES trial_members (id) ON DELETE SET NULL,
+			CONSTRAINT trial_tasks_created_by_foreign FOREIGN KEY (created_by) REFERENCES users (id) ON DELETE CASCADE
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 	} {
 		if _, err := d.ExecContext(ctx, stmt); err != nil {

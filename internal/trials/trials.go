@@ -99,6 +99,34 @@ func (e entryRow) toJSON() map[string]any {
 	})
 }
 
+type trialTaskRow struct {
+	id        int64
+	teamID    int64
+	title     string
+	note      *string
+	memberID  *int64
+	due       *string
+	status    string
+	doneAt    *time.Time
+	createdBy int64
+	createdAt *time.Time
+}
+
+func (tk trialTaskRow) toJSON() map[string]any {
+	return store.CleanMap(map[string]any{
+		"id":         tk.id,
+		"team_id":    tk.teamID,
+		"title":      tk.title,
+		"note":       tk.note,
+		"member_id":  tk.memberID,
+		"due":        tk.due,
+		"status":     tk.status,
+		"done_at":    store.IsoTime(tk.doneAt),
+		"created_by": tk.createdBy,
+		"created_at": store.IsoTime(tk.createdAt),
+	})
+}
+
 func (s *Service) HandleIndex(w http.ResponseWriter, r *http.Request) {
 	u := httpx.UserFrom(r.Context())
 	if u.Role != "monitor" {
@@ -127,8 +155,10 @@ func (s *Service) HandleIndex(w http.ResponseWriter, r *http.Request) {
 
 	membersByTeam := map[int64][]memberRow{}
 	entriesByMember := map[int64][]entryRow{}
+	openTasksByTeam := map[int64]int{}
 	if len(teamIDs) > 0 {
 		membersByTeam, entriesByMember = s.loadMembersAndEntries(r.Context(), teamIDs)
+		openTasksByTeam = s.loadOpenTaskCounts(r.Context(), teamIDs)
 	}
 
 	out := make([]map[string]any, 0, len(teams))
@@ -159,6 +189,7 @@ func (s *Service) HandleIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		row["entries"] = entryCount
 		row["accepted"] = accepted
+		row["open_tasks"] = openTasksByTeam[t.id]
 		out = append(out, row)
 	}
 	httpx.Success(w, out)
@@ -275,11 +306,49 @@ func (s *Service) HandleDetail(w http.ResponseWriter, r *http.Request) {
 		entriesOut = append(entriesOut, e.toJSON())
 	}
 
+	tasks := s.loadTasksForTeam(r.Context(), t.id)
+	tasksOut := make([]map[string]any, 0, len(tasks))
+	for _, tk := range tasks {
+		tasksOut = append(tasksOut, tk.toJSON())
+	}
+
 	httpx.Success(w, map[string]any{
 		"team":    t.toJSON(),
 		"members": memberOut,
 		"entries": entriesOut,
+		"tasks":   tasksOut,
 	})
+}
+
+func (s *Service) HandleDeleteTeam(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	id, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if _, err := s.loadTeamFor(r.Context(), u, id); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(r.Context(), `DELETE FROM trial_tasks WHERE team_id = ?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(r.Context(), `DELETE FROM trial_entries WHERE member_id IN (SELECT id FROM trial_members WHERE team_id = ?)`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(r.Context(), `DELETE FROM trial_members WHERE team_id = ?`, id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(r.Context(), `DELETE FROM trial_teams WHERE id = ?`, id)
+		return err
+	})
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	httpx.Success(w, nil)
 }
 
 func (s *Service) HandleUpdateTeam(w http.ResponseWriter, r *http.Request) {
@@ -544,6 +613,9 @@ func (s *Service) HandleDeleteMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(r.Context(), `UPDATE trial_tasks SET member_id = NULL WHERE member_id = ?`, mid); err != nil {
+			return err
+		}
 		_, _ = tx.ExecContext(r.Context(), `DELETE FROM trial_entries WHERE member_id = ?`, mid)
 		_, err := tx.ExecContext(r.Context(), `DELETE FROM trial_members WHERE id = ?`, mid)
 		return err
@@ -639,6 +711,162 @@ func (s *Service) HandleDeleteEntry(w http.ResponseWriter, r *http.Request) {
 	httpx.Success(w, nil)
 }
 
+func (s *Service) HandleAddTask(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	tid, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	t, err := s.loadTeamFor(r.Context(), u, tid)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	var cnt int
+	_ = s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM trial_tasks WHERE team_id = ?`, t.id).Scan(&cnt)
+	if cnt >= 200 {
+		httpx.HandleErr(w, r, httpx.ErrValidation("title", "api.trials.tasks_limit", map[string]any{"max": 200}))
+		return
+	}
+	input, err := httpx.DecodeMap(r)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	title, err := checkTaskTitle(input["title"])
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	note, err := checkTaskNote(input["note"])
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	memberID, err := s.checkTaskMember(r.Context(), t.id, input["member_id"])
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	due, err := checkTaskDue(input["due"])
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	nowStr := dbx.FormatDBTime(time.Now().UTC())
+	res, err := s.db.ExecContext(r.Context(), `
+		INSERT INTO trial_tasks (team_id, title, note, member_id, due, status, done_at, created_by, created_at)
+		VALUES (?, ?, ?, ?, ?, 'todo', NULL, ?, ?)
+	`, t.id, title, note, memberID, due, u.ID, nowStr)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	tkid, _ := res.LastInsertId()
+	tk, _ := s.loadTaskFor(r.Context(), u, tkid)
+	httpx.Success(w, tk.toJSON(), http.StatusCreated)
+}
+
+func (s *Service) HandleUpdateTask(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	tkid, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	tk, err := s.loadTaskFor(r.Context(), u, tkid)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	patch, err := httpx.DecodeMap(r)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if _, ok := patch["title"]; ok {
+		title, err := checkTaskTitle(patch["title"])
+		if err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
+		tk.title = title
+	}
+	if _, ok := patch["note"]; ok {
+		note, err := checkTaskNote(patch["note"])
+		if err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
+		tk.note = note
+	}
+	if _, ok := patch["member_id"]; ok {
+		mid, err := s.checkTaskMember(r.Context(), tk.teamID, patch["member_id"])
+		if err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
+		tk.memberID = mid
+	}
+	if _, ok := patch["due"]; ok {
+		due, err := checkTaskDue(patch["due"])
+		if err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
+		tk.due = due
+	}
+	if _, ok := patch["status"]; ok {
+		st := strVal(patch["status"])
+		if st != "todo" && st != "doing" && st != "done" {
+			httpx.HandleErr(w, r, httpx.ErrValidation("status", "api.trials.status_invalid"))
+			return
+		}
+		if st != tk.status {
+			tk.status = st
+			if st == "done" {
+				now := time.Now().UTC()
+				tk.doneAt = &now
+			} else {
+				tk.doneAt = nil
+			}
+		}
+	}
+	var doneAtStr *string
+	if tk.doneAt != nil {
+		s := dbx.FormatDBTime(*tk.doneAt)
+		doneAtStr = &s
+	}
+	_, err = s.db.ExecContext(r.Context(), `
+		UPDATE trial_tasks SET title = ?, note = ?, member_id = ?, due = ?, status = ?, done_at = ? WHERE id = ?
+	`, tk.title, tk.note, tk.memberID, tk.due, tk.status, doneAtStr, tk.id)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	updated, _ := s.loadTaskFor(r.Context(), u, tk.id)
+	httpx.Success(w, updated.toJSON())
+}
+
+func (s *Service) HandleDeleteTask(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	tkid, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if _, err := s.loadTaskFor(r.Context(), u, tkid); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if _, err := s.db.ExecContext(r.Context(), `DELETE FROM trial_tasks WHERE id = ?`, tkid); err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	httpx.Success(w, nil)
+}
+
 func (s *Service) loadTeamFor(ctx context.Context, u *store.User, id int64) (teamRow, error) {
 	if u.Role != "monitor" {
 		return teamRow{}, httpx.ErrForbidden("api.trials.forbidden")
@@ -686,6 +914,181 @@ func (s *Service) loadMemberFor(ctx context.Context, u *store.User, mid int64) (
 	}
 	m.createdAt = dbx.ParseTime(crRaw)
 	return m, nil
+}
+
+func (s *Service) loadTaskFor(ctx context.Context, u *store.User, tkid int64) (trialTaskRow, error) {
+	if u.Role != "monitor" {
+		return trialTaskRow{}, httpx.ErrForbidden("api.trials.forbidden")
+	}
+	var tk trialTaskRow
+	var note sql.NullString
+	var mid sql.NullInt64
+	var dueRaw, doneRaw, crRaw any
+	var createdBy int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT ttk.id, ttk.team_id, ttk.title, ttk.note, ttk.member_id, ttk.due, ttk.status, ttk.done_at, ttk.created_by, ttk.created_at, tt.created_by
+		FROM trial_tasks ttk
+		INNER JOIN trial_teams tt ON tt.id = ttk.team_id
+		WHERE ttk.id = ?
+	`, tkid).Scan(&tk.id, &tk.teamID, &tk.title, &note, &mid, &dueRaw, &tk.status, &doneRaw, &tk.createdBy, &crRaw, &createdBy)
+	if err != nil || createdBy != u.ID {
+		return tk, httpx.ErrNotFound("api.trials.task_not_found")
+	}
+	if note.Valid && note.String != "" {
+		v := note.String
+		tk.note = &v
+	}
+	if mid.Valid && mid.Int64 > 0 {
+		v := mid.Int64
+		tk.memberID = &v
+	}
+	tk.due = dbx.ParseDateOnly(dueRaw)
+	tk.doneAt = dbx.ParseTime(doneRaw)
+	tk.createdAt = dbx.ParseTime(crRaw)
+	return tk, nil
+}
+
+func (s *Service) loadOpenTaskCounts(ctx context.Context, teamIDs []int64) map[int64]int {
+	out := map[int64]int{}
+	if len(teamIDs) == 0 {
+		return out
+	}
+	ph, args := dbx.InInt64(teamIDs)
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
+		SELECT team_id, COUNT(*) FROM trial_tasks WHERE team_id IN (%s) AND status != 'done' GROUP BY team_id
+	`, ph), args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tid int64
+		var cnt int
+		if rows.Scan(&tid, &cnt) == nil {
+			out[tid] = cnt
+		}
+	}
+	return out
+}
+
+func (s *Service) loadTasksForTeam(ctx context.Context, teamID int64) []trialTaskRow {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, team_id, title, note, member_id, due, status, done_at, created_by, created_at
+		FROM trial_tasks WHERE team_id = ?
+	`, teamID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var list []trialTaskRow
+	for rows.Next() {
+		var tk trialTaskRow
+		var note sql.NullString
+		var mid sql.NullInt64
+		var dueRaw, doneRaw, crRaw any
+		if rows.Scan(&tk.id, &tk.teamID, &tk.title, &note, &mid, &dueRaw, &tk.status, &doneRaw, &tk.createdBy, &crRaw) == nil {
+			if note.Valid && note.String != "" {
+				v := note.String
+				tk.note = &v
+			}
+			if mid.Valid && mid.Int64 > 0 {
+				v := mid.Int64
+				tk.memberID = &v
+			}
+			tk.due = dbx.ParseDateOnly(dueRaw)
+			tk.doneAt = dbx.ParseTime(doneRaw)
+			tk.createdAt = dbx.ParseTime(crRaw)
+			list = append(list, tk)
+		}
+	}
+	rank := map[string]int{"doing": 0, "todo": 1, "done": 2}
+	sort.SliceStable(list, func(i, j int) bool {
+		ri, rj := rank[list[i].status], rank[list[j].status]
+		if ri != rj {
+			return ri < rj
+		}
+		di, dj := "9999-99-99", "9999-99-99"
+		if list[i].due != nil && *list[i].due != "" {
+			di = *list[i].due
+		}
+		if list[j].due != nil && *list[j].due != "" {
+			dj = *list[j].due
+		}
+		if di != dj {
+			return di < dj
+		}
+		var ti, tj int64
+		if list[i].createdAt != nil {
+			ti = list[i].createdAt.UnixNano()
+		}
+		if list[j].createdAt != nil {
+			tj = list[j].createdAt.UnixNano()
+		}
+		if ti != tj {
+			return ti > tj
+		}
+		return list[i].id > list[j].id
+	})
+	return list
+}
+
+func checkTaskTitle(raw any) (string, error) {
+	title := strings.TrimSpace(strVal(raw))
+	if title == "" {
+		return "", httpx.ErrValidation("title", "api.trials.task_title_required")
+	}
+	if support.RuneLen(title) > 200 {
+		return "", httpx.ErrValidation("title", "api.trials.task_title_max", map[string]any{"max": 200})
+	}
+	return title, nil
+}
+
+func checkTaskNote(raw any) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	tr := strings.TrimSpace(strVal(raw))
+	if support.RuneLen(tr) > 1000 {
+		return nil, httpx.ErrValidation("note", "api.trials.task_note_max", map[string]any{"max": 1000})
+	}
+	if tr == "" {
+		return nil, nil
+	}
+	return &tr, nil
+}
+
+func (s *Service) checkTaskMember(ctx context.Context, teamID int64, raw any) (*int64, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	mid, ok := toInt64Strict(raw)
+	if !ok || mid <= 0 {
+		return nil, httpx.ErrValidation("member_id", "api.trials.task_member_invalid")
+	}
+	var cnt int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM trial_members WHERE id = ? AND team_id = ?`, mid, teamID).Scan(&cnt)
+	if cnt == 0 {
+		return nil, httpx.ErrValidation("member_id", "api.trials.task_member_invalid")
+	}
+	return &mid, nil
+}
+
+func checkTaskDue(raw any) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	str, ok := raw.(string)
+	if !ok {
+		return nil, httpx.ErrValidation("due", "api.trials.task_due_invalid")
+	}
+	val := strings.TrimSpace(str)
+	if val == "" {
+		return nil, nil
+	}
+	if !support.IsRealDay(val) {
+		return nil, httpx.ErrValidation("due", "api.trials.task_due_invalid")
+	}
+	return &val, nil
 }
 
 func (s *Service) loadMembersAndEntries(ctx context.Context, teamIDs []int64) (map[int64][]memberRow, map[int64][]entryRow) {

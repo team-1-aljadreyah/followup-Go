@@ -932,6 +932,19 @@ CREATE TABLE `task_dependencies` (
   CONSTRAINT `task_dependencies_task_id_foreign` FOREIGN KEY (`task_id`) REFERENCES `tasks` (`id`)
 ) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+DROP TABLE IF EXISTS `task_helpers`;
+CREATE TABLE `task_helpers` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `task_id` bigint(20) unsigned NOT NULL,
+  `user_id` bigint(20) unsigned NOT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `task_helpers_task_id_user_id_unique` (`task_id`,`user_id`),
+  KEY `task_helpers_user_id_index` (`user_id`),
+  CONSTRAINT `task_helpers_task_id_foreign` FOREIGN KEY (`task_id`) REFERENCES `tasks` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `task_helpers_user_id_foreign` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 DROP TABLE IF EXISTS `task_events`;
 CREATE TABLE `task_events` (
   `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
@@ -1034,6 +1047,27 @@ CREATE TABLE `trial_members` (
   CONSTRAINT `trial_members_team_id_foreign` FOREIGN KEY (`team_id`) REFERENCES `trial_teams` (`id`) ON DELETE CASCADE,
   CONSTRAINT `trial_members_user_id_foreign` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+DROP TABLE IF EXISTS `trial_tasks`;
+CREATE TABLE `trial_tasks` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `team_id` bigint(20) unsigned NOT NULL,
+  `title` varchar(200) NOT NULL,
+  `note` varchar(1000) DEFAULT NULL,
+  `member_id` bigint(20) unsigned DEFAULT NULL,
+  `due` date DEFAULT NULL,
+  `status` enum('todo','doing','done') NOT NULL DEFAULT 'todo',
+  `done_at` timestamp NULL DEFAULT NULL,
+  `created_by` bigint(20) unsigned NOT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `trial_tasks_team_id_index` (`team_id`),
+  KEY `trial_tasks_member_id_index` (`member_id`),
+  KEY `trial_tasks_created_by_foreign` (`created_by`),
+  CONSTRAINT `trial_tasks_team_id_foreign` FOREIGN KEY (`team_id`) REFERENCES `trial_teams` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `trial_tasks_member_id_foreign` FOREIGN KEY (`member_id`) REFERENCES `trial_members` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `trial_tasks_created_by_foreign` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 DROP TABLE IF EXISTS `trial_teams`;
 CREATE TABLE `trial_teams` (

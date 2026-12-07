@@ -95,8 +95,12 @@ func ErrValidationMap(messageKey string, fieldKeys map[string]string) *APIError 
 	return &APIError{Status: http.StatusUnprocessableEntity, Code: "VALIDATION", Key: messageKey, Errors: fieldKeys}
 }
 
-func ErrConflict(key string) *APIError {
-	return &APIError{Status: http.StatusConflict, Code: "BAD_STATE", Key: key}
+func ErrConflict(key string, params ...map[string]any) *APIError {
+	var p map[string]any
+	if len(params) > 0 {
+		p = params[0]
+	}
+	return &APIError{Status: http.StatusConflict, Code: "BAD_STATE", Key: key, Params: p}
 }
 
 func ErrRateLimited(key string, params ...map[string]any) *APIError {

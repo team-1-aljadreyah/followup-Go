@@ -391,11 +391,15 @@ func (a *App) buildRouter() *chi.Mux {
 			p.Post("/trials", a.Trials.HandleCreateTeam)
 			p.Get("/trials/{id:[0-9]+}", a.Trials.HandleDetail)
 			p.Patch("/trials/{id:[0-9]+}", a.Trials.HandleUpdateTeam)
+			p.Delete("/trials/{id:[0-9]+}", a.Trials.HandleDeleteTeam)
 			p.Post("/trials/{id:[0-9]+}/members", a.Trials.HandleAddMember)
 			p.Patch("/trials/members/{id:[0-9]+}", a.Trials.HandleUpdateMember)
 			p.Delete("/trials/members/{id:[0-9]+}", a.Trials.HandleDeleteMember)
 			p.Post("/trials/members/{id:[0-9]+}/entries", a.Trials.HandleAddEntry)
 			p.Delete("/trials/entries/{id:[0-9]+}", a.Trials.HandleDeleteEntry)
+			p.Post("/trials/{id:[0-9]+}/tasks", a.Trials.HandleAddTask)
+			p.Patch("/trials/tasks/{id:[0-9]+}", a.Trials.HandleUpdateTask)
+			p.Delete("/trials/tasks/{id:[0-9]+}", a.Trials.HandleDeleteTask)
 
 			// Admin, Advanced Settings, Audit
 			p.Get("/admin/users", a.Admin.HandleUsers)

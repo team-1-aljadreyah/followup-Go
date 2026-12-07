@@ -91,15 +91,37 @@ func (s *Service) Send(ctx context.Context, dayOverride string) (map[string]int6
 		}
 		_ = trows.Close()
 	}
+	helpersByTask := map[int64][]int64{}
+	if len(taskItems) > 0 {
+		tids := make([]int64, 0, len(taskItems))
+		for _, it := range taskItems {
+			tids = append(tids, it.tid)
+		}
+		ph, args := dbx.InInt64(tids)
+		if hrows, herr := s.db.QueryContext(ctx, fmt.Sprintf(`SELECT task_id, user_id FROM task_helpers WHERE task_id IN (%s) ORDER BY id ASC`, ph), args...); herr == nil {
+			for hrows.Next() {
+				var tid, uid int64
+				if hrows.Scan(&tid, &uid) == nil {
+					helpersByTask[tid] = append(helpersByTask[tid], uid)
+				}
+			}
+			_ = hrows.Close()
+		}
+	}
 	for _, it := range taskItems {
 		p := projByID[it.pid]
 		if p == nil || p.State != "active" || isDoneStatus(p, it.status) {
 			continue
 		}
-		if !it.assignee.Valid || it.assignee.Int64 <= 0 {
+		var rawRecs []int64
+		if it.assignee.Valid && it.assignee.Int64 > 0 {
+			rawRecs = append(rawRecs, it.assignee.Int64)
+		}
+		rawRecs = append(rawRecs, helpersByTask[it.tid]...)
+		recs := uniquePositive(rawRecs...)
+		if len(recs) == 0 {
 			continue
 		}
-		recs := []int64{it.assignee.Int64}
 		var kind string
 		if it.due < day {
 			kind = "task_overdue"

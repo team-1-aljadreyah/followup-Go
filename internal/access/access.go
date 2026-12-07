@@ -471,18 +471,40 @@ func CanTakePart(u *store.User, p *Project) bool {
 }
 
 func CanManageTasks(u *store.User, p *Project) bool {
-	return u.IsCEO() || p.PMID == u.ID || (u.Role == "lead" && p.IsMember(u.ID))
+	return u.IsCEO() || p.PMID == u.ID || u.Role == "monitor" || (u.Role == "lead" && p.IsMember(u.ID))
+}
+
+func CanAddTasks(u *store.User, p *Project) bool {
+	if u.Role == "admin" {
+		return false
+	}
+	return CanManageTasks(u, p) || p.IsMember(u.ID)
+}
+
+func CanBringIntoProject(u *store.User, p *Project) bool {
+	return CanManageTasks(u, p)
 }
 
 func CanApprove(u *store.User, p *Project) bool {
 	return u.IsCEO() || CanManageTasks(u, p)
 }
 
-func CanMoveTask(u *store.User, p *Project, assigneeID *int64) bool {
+func CanMoveTask(u *store.User, p *Project, assigneeID *int64, helperIDs ...int64) bool {
 	if CanManageTasks(u, p) {
 		return true
 	}
-	return assigneeID != nil && *assigneeID == u.ID && p.IsMember(u.ID)
+	if !p.IsMember(u.ID) {
+		return false
+	}
+	if assigneeID != nil && *assigneeID == u.ID {
+		return true
+	}
+	for _, hid := range helperIDs {
+		if hid == u.ID {
+			return true
+		}
+	}
+	return false
 }
 
 func CanManageBugs(u *store.User, p *Project) bool {

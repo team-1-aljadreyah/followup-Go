@@ -497,7 +497,7 @@ func (s *Service) HandleImportUsers(w http.ResponseWriter, r *http.Request) {
 func (s *Service) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	u := httpx.UserFrom(ctx)
-	if !access.CanAdminister(u) {
+	if !access.CanAdminister(u) && u.Role != "monitor" {
 		httpx.HandleErr(w, r, httpx.ErrForbidden("api.admin.forbidden"))
 		return
 	}
@@ -505,6 +505,18 @@ func (s *Service) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.HandleErr(w, r, err)
 		return
+	}
+	input, err := httpx.DecodeMap(r)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if !access.CanAdminister(u) {
+		_, isBool := input["active"].(bool)
+		if len(input) != 1 || !hasKey(input, "active") || !isBool {
+			httpx.HandleErr(w, r, httpx.ErrForbidden("api.admin.forbidden"))
+			return
+		}
 	}
 	target, err := store.FindUserByID(ctx, s.db, "", id)
 	if err != nil {
@@ -515,11 +527,15 @@ func (s *Service) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, httpx.ErrNotFound("api.admin.user_not_found"))
 		return
 	}
-
-	input, err := httpx.DecodeMap(r)
-	if err != nil {
-		httpx.HandleErr(w, r, err)
-		return
+	if !access.CanAdminister(u) {
+		if target.ID == u.ID {
+			httpx.HandleErr(w, r, httpx.ErrConflict("api.admin.self_guard"))
+			return
+		}
+		if target.IsCEO() || target.Role == "admin" {
+			httpx.HandleErr(w, r, httpx.ErrForbidden("api.admin.monitor_stop_forbidden"))
+			return
+		}
 	}
 
 	newName := target.Name
@@ -588,11 +604,7 @@ func (s *Service) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if target.ID == u.ID && (newRole != target.Role || !newActive) {
-		field := "role"
-		if !newActive {
-			field = "active"
-		}
-		httpx.HandleErr(w, r, httpx.ErrValidation(field, "api.admin.self_guard"))
+		httpx.HandleErr(w, r, httpx.ErrConflict("api.admin.self_guard"))
 		return
 	}
 
@@ -600,7 +612,7 @@ func (s *Service) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		var cnt int
 		_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1`).Scan(&cnt)
 		if cnt <= 1 {
-			httpx.HandleErr(w, r, httpx.ErrValidation("role", "api.admin.last_admin"))
+			httpx.HandleErr(w, r, httpx.ErrConflict("api.admin.last_admin"))
 			return
 		}
 	}
@@ -618,7 +630,7 @@ func (s *Service) HandleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			_ = rows.Close()
 		}
 		if len(codes) > 0 {
-			httpx.HandleErr(w, r, httpx.ErrValidation("role", "api.admin.pm_open_projects", map[string]any{"codes": strings.Join(codes, ", ")}))
+			httpx.HandleErr(w, r, httpx.ErrConflict("api.admin.pm_open_projects", map[string]any{"codes": strings.Join(codes, ", ")}))
 			return
 		}
 	}
@@ -1285,7 +1297,7 @@ func (s *Service) HandleCreateTeam(w http.ResponseWriter, r *http.Request) {
 func (s *Service) HandleUpdateTeam(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	u := httpx.UserFrom(ctx)
-	if !access.CanAdminister(u) {
+	if !access.CanAdminister(u) && u.Role != "monitor" {
 		httpx.HandleErr(w, r, httpx.ErrForbidden("api.admin.forbidden"))
 		return
 	}
@@ -1293,6 +1305,19 @@ func (s *Service) HandleUpdateTeam(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpx.HandleErr(w, r, err)
 		return
+	}
+	input, err := httpx.DecodeMap(r)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if !access.CanAdminister(u) {
+		for k := range input {
+			if k != "name" && k != "name_en" {
+				httpx.HandleErr(w, r, httpx.ErrForbidden("api.admin.forbidden"))
+				return
+			}
+		}
 	}
 	var curName string
 	var curNameEn sql.NullString
@@ -1306,17 +1331,15 @@ func (s *Service) HandleUpdateTeam(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
-
-	input, err := httpx.DecodeMap(r)
-	if err != nil {
-		httpx.HandleErr(w, r, err)
-		return
-	}
 	newName := curName
 	if hasKey(input, "name") {
 		newName = strings.TrimSpace(strVal(input["name"]))
 		if newName == "" {
 			httpx.HandleErr(w, r, httpx.ErrValidation("name", "api.admin.team_name_required"))
+			return
+		}
+		if support.RuneLen(newName) > 80 {
+			httpx.HandleErr(w, r, httpx.ErrValidation("name", "api.admin.team_name_max"))
 			return
 		}
 		var dup int
@@ -1355,7 +1378,11 @@ func (s *Service) HandleUpdateTeam(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
-	s.audit.Log(ctx, &u.ID, "team_changed", "team", &id, newName, nil)
+	var teamChanges []audit.Change
+	if newName != curName {
+		teamChanges = append(teamChanges, audit.Change{Field: "name", From: &curName, To: &newName})
+	}
+	s.audit.Log(ctx, &u.ID, "team_changed", "team", &id, newName, teamChanges)
 	if newLead != nil {
 		store.InvalidateUsersCache()
 		if !eqInt64Ptr(newLead, curLeadPtr) {

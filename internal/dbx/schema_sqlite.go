@@ -249,6 +249,13 @@ var sqliteStatements = []string{
 		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		UNIQUE(task_id, depends_on_task_id)
 	)`,
+	`CREATE TABLE IF NOT EXISTS task_helpers (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(task_id, user_id)
+	)`,
 	`CREATE TABLE IF NOT EXISTS task_approvals (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		task_id INTEGER NOT NULL REFERENCES tasks(id),
@@ -628,5 +635,17 @@ var sqliteStatements = []string{
 		text TEXT,
 		by_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE TABLE IF NOT EXISTS trial_tasks (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		team_id INTEGER NOT NULL REFERENCES trial_teams(id) ON DELETE CASCADE,
+		title TEXT NOT NULL,
+		note TEXT,
+		member_id INTEGER REFERENCES trial_members(id) ON DELETE SET NULL,
+		due TEXT,
+		status TEXT NOT NULL DEFAULT 'todo',
+		done_at TEXT,
+		created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
 }

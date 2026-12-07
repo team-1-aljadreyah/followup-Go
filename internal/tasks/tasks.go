@@ -52,6 +52,7 @@ type taskRow struct {
 	createdAt     *time.Time
 	updatedAt     *time.Time
 	dependsOn     []int64
+	helperIDs     []int64
 	approval      map[string]any
 }
 
@@ -79,6 +80,9 @@ func (t *taskRow) toJSON() map[string]any {
 	}
 	if len(t.dependsOn) > 0 {
 		m["depends_on"] = t.dependsOn
+	}
+	if len(t.helperIDs) > 0 {
+		m["helper_ids"] = t.helperIDs
 	}
 	return store.CleanMap(m)
 }
@@ -124,8 +128,8 @@ func (s *Service) HandleMyTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ph, args := dbx.InInt64(visIDs)
-	allArgs := append([]any{u.ID}, args...)
-	list, err := s.loadTasks(r.Context(), fmt.Sprintf(`WHERE assignee_id = ? AND project_id IN (%s) ORDER BY id ASC`, ph), allArgs...)
+	allArgs := append([]any{u.ID, u.ID}, args...)
+	list, err := s.loadTasks(r.Context(), fmt.Sprintf(`WHERE (assignee_id = ? OR EXISTS (SELECT 1 FROM task_helpers th WHERE th.task_id = tasks.id AND th.user_id = ?)) AND project_id IN (%s) ORDER BY id ASC`, ph), allArgs...)
 	if err != nil {
 		httpx.HandleErr(w, r, err)
 		return
@@ -164,7 +168,7 @@ func (s *Service) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
-	if !access.CanManageTasks(u, p) {
+	if !access.CanAddTasks(u, p) {
 		httpx.HandleErr(w, r, httpx.ErrForbidden("api.tasks.create_forbidden"))
 		return
 	}
@@ -176,6 +180,29 @@ func (s *Service) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	if err := s.checkFields(r.Context(), p, fields, true, nil); err != nil {
 		httpx.HandleErr(w, r, err)
 		return
+	}
+
+	var assigneeID *int64
+	if aid := optInt64(fields["assignee_id"]); aid != nil {
+		assigneeID = aid
+	}
+	var rawHelpers []int64
+	if hasKey(fields, "helper_ids") {
+		rawHelpers, _ = parseHelperIDs(fields["helper_ids"])
+	}
+	helpers := cleanHelpers(rawHelpers, assigneeID)
+
+	if !access.CanBringIntoProject(u, p) {
+		if assigneeID != nil && !p.IsMember(*assigneeID) {
+			httpx.HandleErr(w, r, httpx.ErrValidation("assignee_id", "api.tasks.assignee_not_member"))
+			return
+		}
+		for _, hid := range rawHelpers {
+			if !p.IsMember(hid) {
+				httpx.HandleErr(w, r, httpx.ErrValidation("helper_ids", "api.tasks.helpers_not_member"))
+				return
+			}
+		}
 	}
 
 	statusKey := ""
@@ -197,10 +224,6 @@ func (s *Service) HandleCreate(w http.ResponseWriter, r *http.Request) {
 
 	var taskID int64
 	var taskCode, taskTitle string
-	var assigneeID *int64
-	if aid := optInt64(fields["assignee_id"]); aid != nil {
-		assigneeID = aid
-	}
 	var sprintID *int64
 	if p.UsesSprints {
 		sprintID = optInt64(fields["sprint_id"])
@@ -216,8 +239,10 @@ func (s *Service) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	desc := strings.TrimSpace(strVal(fields["description"]))
 	nowStr := dbx.FormatDBTime(time.Now().UTC())
 	taskPrefix := s.advanced.CodePrefix(r.Context(), "task")
+	canBring := access.CanBringIntoProject(u, p)
 
-	var addedToProject *int64
+	var addedToProject []int64
+	addedSeen := map[int64]bool{}
 	err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
 		code, err := dbx.NextCode(r.Context(), s.db, tx, "task", taskPrefix)
 		if err != nil {
@@ -236,13 +261,23 @@ func (s *Service) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if assigneeID != nil && !p.IsMember(*assigneeID) {
-			if _, err := tx.ExecContext(r.Context(), s.db.InsertIgnore()+` INTO project_members (project_id, user_id, created_at) VALUES (?, ?, ?)`, p.ID, *assigneeID, nowStr); err != nil {
+		for _, hid := range helpers {
+			if _, err := tx.ExecContext(r.Context(), s.db.InsertIgnore()+` INTO task_helpers (task_id, user_id, created_at) VALUES (?, ?, ?)`, taskID, hid, nowStr); err != nil {
 				return err
 			}
-			_, _ = tx.ExecContext(r.Context(), `INSERT INTO project_events (project_id, actor_id, kind, `+"`to`"+`, at) VALUES (?, ?, 'member_added', ?, ?)`,
-				p.ID, u.ID, strconv.FormatInt(*assigneeID, 10), nowStr)
-			addedToProject = assigneeID
+		}
+		if canBring {
+			for _, uid := range peopleOnTask(assigneeID, helpers) {
+				if !p.IsMember(uid) && !addedSeen[uid] {
+					if _, err := tx.ExecContext(r.Context(), s.db.InsertIgnore()+` INTO project_members (project_id, user_id, created_at) VALUES (?, ?, ?)`, p.ID, uid, nowStr); err != nil {
+						return err
+					}
+					_, _ = tx.ExecContext(r.Context(), `INSERT INTO project_events (project_id, actor_id, kind, `+"`to`"+`, at) VALUES (?, ?, 'member_added', ?, ?)`,
+						p.ID, u.ID, strconv.FormatInt(uid, 10), nowStr)
+					addedSeen[uid] = true
+					addedToProject = append(addedToProject, uid)
+				}
+			}
 		}
 		return nil
 	})
@@ -251,16 +286,16 @@ func (s *Service) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if addedToProject != nil {
+	if len(addedToProject) > 0 {
 		access.InvalidateProjectsCache()
-		s.notifications.Notify(r.Context(), []int64{*addedToProject}, "project_added", notifications.About{
-			ActorID:   &u.ID,
+		s.notifications.Notify(r.Context(), addedToProject, "project_added", notifications.About{
+			ActorID: &u.ID,
 			ProjectID: &p.ID,
 			Data:      notifications.AboutProject(p.Name, p.NameEn),
 		})
 	}
-	if assigneeID != nil {
-		s.notifications.Notify(r.Context(), []int64{*assigneeID}, "task_assigned", notifications.About{
+	if recips := peopleOnTask(assigneeID, helpers); len(recips) > 0 {
+		s.notifications.Notify(r.Context(), recips, "task_assigned", notifications.About{
 			ActorID:   &u.ID,
 			ProjectID: &p.ID,
 			TaskID:    &taskID,
@@ -294,15 +329,18 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	nextAssignee := t.assigneeID
 	if _, hasA := patch["assignee_id"]; hasA {
-		nextA := optInt64(patch["assignee_id"])
-		if !eqInt64Ptr(nextA, t.assigneeID) {
+		nextAssignee = optInt64(patch["assignee_id"])
+		if !eqInt64Ptr(nextAssignee, t.assigneeID) {
 			if err := s.advanced.RequireAction(r.Context(), u, "reassign_task"); err != nil {
 				httpx.HandleErr(w, r, err)
 				return
 			}
 		}
 	}
+	helpersBefore := append([]int64(nil), t.helperIDs...)
+	hasHelpers := hasKey(patch, "helper_ids")
 	if _, hasDue := patch["due"]; hasDue {
 		nextD := optStr(patch["due"])
 		if !eqStrPtr(nextD, t.due) {
@@ -328,6 +366,19 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rawHelpers := helpersBefore
+	if hasHelpers {
+		rawHelpers, _ = parseHelperIDs(patch["helper_ids"])
+	}
+	helpersAfter := cleanHelpers(rawHelpers, nextAssignee)
+	helpersChanged := !int64SlicesEqual(helpersBefore, helpersAfter)
+	if hasHelpers && helpersChanged {
+		if err := s.advanced.RequireAction(r.Context(), u, "reassign_task"); err != nil {
+			httpx.HandleErr(w, r, err)
+			return
+		}
+	}
+
 	var dueNote *string
 	if dn := strings.TrimSpace(strVal(patch["due_note"])); dn != "" {
 		if support.RuneLen(dn) > 300 {
@@ -339,7 +390,8 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	nowStr := dbx.FormatDBTime(time.Now().UTC())
 	var notifyAssigneeID *int64
-	var addedToProject *int64
+	var addedToProject []int64
+	addedSeen := map[int64]bool{}
 	var notifyDue bool
 	var notifyDueVal *string
 
@@ -383,13 +435,14 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 					t.assigneeID = after
 					if after != nil {
 						notifyAssigneeID = after
-						if !p.IsMember(*after) {
+						if !p.IsMember(*after) && !addedSeen[*after] {
 							if _, err := tx.ExecContext(r.Context(), s.db.InsertIgnore()+` INTO project_members (project_id, user_id, created_at) VALUES (?, ?, ?)`, p.ID, *after, nowStr); err != nil {
 								return err
 							}
 							_, _ = tx.ExecContext(r.Context(), `INSERT INTO project_events (project_id, actor_id, kind, `+"`to`"+`, at) VALUES (?, ?, 'member_added', ?, ?)`,
 								p.ID, u.ID, strconv.FormatInt(*after, 10), nowStr)
-							addedToProject = after
+							addedSeen[*after] = true
+							addedToProject = append(addedToProject, *after)
 						}
 					}
 				}
@@ -417,6 +470,29 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 					t.phaseID = after
 				}
 			}
+		}
+
+		if helpersChanged {
+			_, _ = tx.ExecContext(r.Context(), `INSERT INTO task_events (task_id, actor_id, kind, `+"`from`"+`, `+"`to`"+`, at) VALUES (?, ?, 'helpers', ?, ?, ?)`,
+				t.id, u.ID, joinInt64Ptr(helpersBefore), joinInt64Ptr(helpersAfter), nowStr)
+			if _, err := tx.ExecContext(r.Context(), `DELETE FROM task_helpers WHERE task_id = ?`, t.id); err != nil {
+				return err
+			}
+			for _, hid := range helpersAfter {
+				if _, err := tx.ExecContext(r.Context(), s.db.InsertIgnore()+` INTO task_helpers (task_id, user_id, created_at) VALUES (?, ?, ?)`, t.id, hid, nowStr); err != nil {
+					return err
+				}
+				if hasHelpers && !p.IsMember(hid) && !addedSeen[hid] {
+					if _, err := tx.ExecContext(r.Context(), s.db.InsertIgnore()+` INTO project_members (project_id, user_id, created_at) VALUES (?, ?, ?)`, p.ID, hid, nowStr); err != nil {
+						return err
+					}
+					_, _ = tx.ExecContext(r.Context(), `INSERT INTO project_events (project_id, actor_id, kind, `+"`to`"+`, at) VALUES (?, ?, 'member_added', ?, ?)`,
+						p.ID, u.ID, strconv.FormatInt(hid, 10), nowStr)
+					addedSeen[hid] = true
+					addedToProject = append(addedToProject, hid)
+				}
+			}
+			t.helperIDs = helpersAfter
 		}
 
 		if _, ok := patch["start"]; ok {
@@ -460,9 +536,9 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if addedToProject != nil {
+	if len(addedToProject) > 0 {
 		access.InvalidateProjectsCache()
-		s.notifications.Notify(r.Context(), []int64{*addedToProject}, "project_added", notifications.About{
+		s.notifications.Notify(r.Context(), addedToProject, "project_added", notifications.About{
 			ActorID: &u.ID, ProjectID: &p.ID, Data: notifications.AboutProject(p.Name, p.NameEn),
 		})
 	}
@@ -471,19 +547,34 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 			ActorID: &u.ID, ProjectID: &p.ID, TaskID: &t.id, Data: notifications.AboutTask(t.code, t.title, p.Name, p.NameEn),
 		})
 	}
-	if notifyDue && t.assigneeID != nil {
-		d := notifications.AboutTask(t.code, t.title, p.Name, p.NameEn)
-		if notifyDueVal != nil {
-			d["due"] = *notifyDueVal
-		} else {
-			d["due"] = nil
+	if helpersChanged {
+		var newlyAddedHelpers []int64
+		for _, hid := range helpersAfter {
+			if !containsInt64(helpersBefore, hid) {
+				newlyAddedHelpers = append(newlyAddedHelpers, hid)
+			}
 		}
-		if dueNote != nil {
-			d["note"] = *dueNote
+		if len(newlyAddedHelpers) > 0 {
+			s.notifications.Notify(r.Context(), newlyAddedHelpers, "task_assigned", notifications.About{
+				ActorID: &u.ID, ProjectID: &p.ID, TaskID: &t.id, Data: notifications.AboutTask(t.code, t.title, p.Name, p.NameEn),
+			})
 		}
-		s.notifications.Notify(r.Context(), []int64{*t.assigneeID}, "task_due_changed", notifications.About{
-			ActorID: &u.ID, ProjectID: &p.ID, TaskID: &t.id, Data: d,
-		})
+	}
+	if notifyDue {
+		if recips := peopleOnTask(t.assigneeID, helpersAfter); len(recips) > 0 {
+			d := notifications.AboutTask(t.code, t.title, p.Name, p.NameEn)
+			if notifyDueVal != nil {
+				d["due"] = *notifyDueVal
+			} else {
+				d["due"] = nil
+			}
+			if dueNote != nil {
+				d["note"] = *dueNote
+			}
+			s.notifications.Notify(r.Context(), recips, "task_due_changed", notifications.About{
+				ActorID: &u.ID, ProjectID: &p.ID, TaskID: &t.id, Data: d,
+			})
+		}
 	}
 
 	updated, _, _ := s.taskForOrFail(r.Context(), u, id)
@@ -502,7 +593,7 @@ func (s *Service) HandleMove(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
-	if !access.CanMoveTask(u, p, t.assigneeID) {
+	if !access.CanMoveTask(u, p, t.assigneeID, t.helperIDs...) {
 		httpx.HandleErr(w, r, httpx.ErrForbidden("api.tasks.move_forbidden"))
 		return
 	}
@@ -635,11 +726,7 @@ func (s *Service) HandleMove(w http.ResponseWriter, r *http.Request) {
 			ActorID: &u.ID, ProjectID: &p.ID, TaskID: &t.id, Data: notifications.AboutTask(t.code, t.title, p.Name, p.NameEn),
 		})
 	} else if sendStatusNotif {
-		var recips []int64
-		if t.assigneeID != nil {
-			recips = append(recips, *t.assigneeID)
-		}
-		recips = append(recips, p.PMID)
+		recips := append(peopleOnTask(t.assigneeID, t.helperIDs), p.PMID)
 		d := notifications.AboutTask(t.code, t.title, p.Name, p.NameEn)
 		d["status"] = target.Name
 		d["status_en"] = target.NameEn
@@ -652,9 +739,12 @@ func (s *Service) HandleMove(w http.ResponseWriter, r *http.Request) {
 			ActorID: &u.ID, ProjectID: &p.ID, TaskID: &t.id, Data: d,
 		})
 		for _, wItem := range freedWaiters {
+			if len(wItem.recipients) == 0 {
+				continue
+			}
 			wd := notifications.AboutTask(wItem.code, wItem.title, p.Name, p.NameEn)
 			wd["note"] = t.code
-			s.notifications.Notify(r.Context(), []int64{wItem.assigneeID}, "dependency_done", notifications.About{
+			s.notifications.Notify(r.Context(), wItem.recipients, "dependency_done", notifications.About{
 				ActorID: &u.ID, ProjectID: &p.ID, TaskID: &wItem.taskID, Data: wd,
 			})
 		}
@@ -747,9 +837,12 @@ func (s *Service) HandleDecideApproval(w http.ResponseWriter, r *http.Request) {
 
 	if approve {
 		for _, wItem := range freedWaiters {
+			if len(wItem.recipients) == 0 {
+				continue
+			}
 			wd := notifications.AboutTask(wItem.code, wItem.title, p.Name, p.NameEn)
 			wd["note"] = t.code
-			s.notifications.Notify(r.Context(), []int64{wItem.assigneeID}, "dependency_done", notifications.About{
+			s.notifications.Notify(r.Context(), wItem.recipients, "dependency_done", notifications.About{
 				ActorID: &u.ID, ProjectID: &p.ID, TaskID: &wItem.taskID, Data: wd,
 			})
 		}
@@ -1027,6 +1120,7 @@ func (s *Service) HandleAddComment(w http.ResponseWriter, r *http.Request) {
 	if t.assigneeID != nil {
 		rawRecips = append(rawRecips, *t.assigneeID)
 	}
+	rawRecips = append(rawRecips, t.helperIDs...)
 	rawRecips = append(rawRecips, p.MemberIDs...)
 	rawRecips = append(rawRecips, p.PMID)
 	rawRecips = append(rawRecips, priorAuthors...)
@@ -1225,15 +1319,33 @@ func (s *Service) loadTasks(ctx context.Context, whereSQL string, args ...any) (
 		}
 	}
 
+	loadHelpers := func() {
+		hRows, err := s.db.QueryContext(ctx, fmt.Sprintf(`SELECT task_id, user_id FROM task_helpers WHERE task_id IN (%s) ORDER BY id ASC`, ph), inArgs...)
+		if err != nil {
+			return
+		}
+		defer hRows.Close()
+		for hRows.Next() {
+			var tid, uid int64
+			if hRows.Scan(&tid, &uid) == nil {
+				if t := byID[tid]; t != nil {
+					t.helperIDs = append(t.helperIDs, uid)
+				}
+			}
+		}
+	}
+
 	if !s.db.IsSQLite() {
 		var wg sync.WaitGroup
-		wg.Add(2)
+		wg.Add(3)
 		go func() { defer wg.Done(); loadDeps() }()
 		go func() { defer wg.Done(); loadApprovals() }()
+		go func() { defer wg.Done(); loadHelpers() }()
 		wg.Wait()
 	} else {
 		loadDeps()
 		loadApprovals()
+		loadHelpers()
 	}
 
 	return list, nil
@@ -1261,6 +1373,37 @@ func (s *Service) checkFields(ctx context.Context, p *access.Project, fields map
 		err := s.db.QueryRowContext(ctx, `SELECT active, role FROM users WHERE id = ?`, *aid).Scan(&active, &role)
 		if err != nil || active == 0 || role == "admin" {
 			return httpx.ErrValidation("assignee_id", "api.tasks.assignee_invalid")
+		}
+	}
+	if hasKey(fields, "helper_ids") {
+		hids, ok := parseHelperIDs(fields["helper_ids"])
+		if !ok {
+			return httpx.ErrValidation("helper_ids", "api.tasks.helpers_invalid")
+		}
+		if len(hids) > 8 {
+			return httpx.ErrValidation("helper_ids", "api.tasks.helpers_max", map[string]any{"max": 8})
+		}
+		if len(hids) > 0 {
+			ph, args := dbx.InInt64(hids)
+			rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`SELECT id, active, role FROM users WHERE id IN (%s)`, ph), args...)
+			if err != nil {
+				return err
+			}
+			valid := map[int64]bool{}
+			for rows.Next() {
+				var uid int64
+				var active int
+				var role string
+				if rows.Scan(&uid, &active, &role) == nil && active != 0 && role != "admin" {
+					valid[uid] = true
+				}
+			}
+			_ = rows.Close()
+			for _, hid := range hids {
+				if !valid[hid] {
+					return httpx.ErrValidation("helper_ids", "api.tasks.helpers_member_invalid")
+				}
+			}
 		}
 	}
 	start := optStr(fields["start"])
@@ -1316,7 +1459,7 @@ type waiterNotif struct {
 	taskID     int64
 	code       string
 	title      string
-	assigneeID int64
+	recipients []int64
 }
 
 func (s *Service) collectFreeWaitersTx(ctx context.Context, tx *sql.Tx, p *access.Project, doneTaskID int64) []waiterNotif {
@@ -1328,16 +1471,27 @@ func (s *Service) collectFreeWaitersTx(ctx context.Context, tx *sql.Tx, p *acces
 		SELECT t.id, t.code, t.title, t.assignee_id
 		FROM task_dependencies td
 		INNER JOIN tasks t ON t.id = td.task_id
-		WHERE td.depends_on_task_id = ? AND t.assignee_id IS NOT NULL
+		WHERE td.depends_on_task_id = ?
 	`, doneTaskID)
 	if err != nil {
 		return nil
 	}
-	var cands []waiterNotif
+	type cand struct {
+		taskID     int64
+		code       string
+		title      string
+		assigneeID *int64
+	}
+	var cands []cand
 	for rows.Next() {
-		var w waiterNotif
-		if rows.Scan(&w.taskID, &w.code, &w.title, &w.assigneeID) == nil {
-			cands = append(cands, w)
+		var c cand
+		var aid sql.NullInt64
+		if rows.Scan(&c.taskID, &c.code, &c.title, &aid) == nil {
+			if aid.Valid && aid.Int64 > 0 {
+				v := aid.Int64
+				c.assigneeID = &v
+			}
+			cands = append(cands, c)
 		}
 	}
 	_ = rows.Close()
@@ -1357,7 +1511,21 @@ func (s *Service) collectFreeWaitersTx(ctx context.Context, tx *sql.Tx, p *acces
 		}
 		_ = dRows.Close()
 		if !hasOpen {
-			out = append(out, c)
+			var helpers []int64
+			hRows, herr := tx.QueryContext(ctx, `SELECT user_id FROM task_helpers WHERE task_id = ? ORDER BY id ASC`, c.taskID)
+			if herr == nil {
+				for hRows.Next() {
+					var hid int64
+					if hRows.Scan(&hid) == nil {
+						helpers = append(helpers, hid)
+					}
+				}
+				_ = hRows.Close()
+			}
+			recips := peopleOnTask(c.assigneeID, helpers)
+			if len(recips) > 0 {
+				out = append(out, waiterNotif{taskID: c.taskID, code: c.code, title: c.title, recipients: recips})
+			}
 		}
 	}
 	return out
@@ -1496,5 +1664,101 @@ func int64PtrStr(p *int64) *string {
 		return nil
 	}
 	s := strconv.FormatInt(*p, 10)
+	return &s
+}
+
+func strictInt64(v any) (int64, bool) {
+	switch t := v.(type) {
+	case int:
+		if t > 0 {
+			return int64(t), true
+		}
+	case int64:
+		if t > 0 {
+			return t, true
+		}
+	case float64:
+		n := int64(t)
+		if float64(n) == t && n > 0 {
+			return n, true
+		}
+	case json.Number:
+		if n, err := t.Int64(); err == nil && n > 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func parseHelperIDs(v any) ([]int64, bool) {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	seen := map[int64]bool{}
+	out := make([]int64, 0, len(arr))
+	for _, x := range arr {
+		id, ok := strictInt64(x)
+		if !ok {
+			return nil, false
+		}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out, true
+}
+
+func cleanHelpers(ids []int64, assigneeID *int64) []int64 {
+	seen := map[int64]bool{}
+	var out []int64
+	for _, id := range ids {
+		if id <= 0 || seen[id] || (assigneeID != nil && id == *assigneeID) {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+func peopleOnTask(assigneeID *int64, helperIDs []int64) []int64 {
+	var out []int64
+	seen := map[int64]bool{}
+	if assigneeID != nil && *assigneeID > 0 {
+		out = append(out, *assigneeID)
+		seen[*assigneeID] = true
+	}
+	for _, id := range helperIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func int64SlicesEqual(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func joinInt64Ptr(ids []int64) *string {
+	if len(ids) == 0 {
+		return nil
+	}
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	s := strings.Join(parts, ",")
 	return &s
 }
