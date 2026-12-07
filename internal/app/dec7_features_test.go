@@ -1,12 +1,18 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"followapi/internal/attachments"
 )
 
 func TestMonitorManagesTasksInEveryProject(t *testing.T) {
@@ -1043,6 +1049,169 @@ func TestMonitorRenamesProject(t *testing.T) {
 	})
 	if code != 403 {
 		t.Fatalf("expected 403 when employee renames project, got %d", code)
+	}
+}
+
+func TestAttachmentUploadLimit100MB(t *testing.T) {
+	if attachments.MaxFileBytes != 100*1024*1024 {
+		t.Fatalf("expected MaxFileBytes=100MB, got %d", attachments.MaxFileBytes)
+	}
+	pw := "Password#1234"
+	e := newTestEnv(t)
+
+	pmID := e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
+	pmTok := e.login("pm@example.com", pw)
+
+	code, pResp, raw := e.req("POST", "/api/v1/projects", pmTok, map[string]any{
+		"name":        "Upload Limit Project",
+		"description": "d",
+		"pm_id":       pmID,
+		"start":       "2026-01-01",
+		"end":         "2026-12-31",
+	})
+	if code != 201 {
+		t.Fatalf("create project failed (%d): %s", code, string(raw))
+	}
+	var proj map[string]any
+	_ = json.Unmarshal(pResp.Data, &proj)
+	pid := int64(proj["id"].(float64))
+
+	uploadBytes := func(filename string, content []byte) (int, apiResp, []byte) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, err := mw.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := fw.Write(content); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		_ = mw.Close()
+
+		req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/v1/projects/%d/attachments", e.srv.URL, pid), &buf)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+pmTok)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Accept-Language", "en")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		var parsed apiResp
+		_ = json.Unmarshal(body, &parsed)
+		return resp.StatusCode, parsed, body
+	}
+
+	// >10 MB upload (11 MB) succeeds under the new 100 MB limit
+	elevenMB := bytes.Repeat([]byte("a"), 11*1024*1024)
+	code, _, raw = uploadBytes("eleven.txt", elevenMB)
+	if code != 201 {
+		t.Fatalf("expected 201 for 11 MB upload, got %d: %s", code, string(raw))
+	}
+
+	// >100 MB upload (100 MB + 1 byte) fails with 422 on file mentioning 100 MB
+	over100MB := bytes.Repeat([]byte("a"), 100*1024*1024+1)
+	code, errResp, raw := uploadBytes("over.txt", over100MB)
+	if code != 422 || errResp.Errors["file"] == nil || !strings.Contains(fmt.Sprint(errResp.Errors["file"]), "100 MB") {
+		t.Fatalf("expected 422 on file with 100 MB message, got code=%d raw=%s", code, string(raw))
+	}
+}
+
+func TestReopenCompletedProject(t *testing.T) {
+	pw := "Password#1234"
+	e := newTestEnv(t)
+
+	pmID := e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
+	monID := e.seedUser("Monitor", "mon@example.com", "monitor", pw, nil, nil)
+	empID := e.seedUser("Emp", "emp@example.com", "employee", pw, nil, nil)
+
+	pmTok := e.login("pm@example.com", pw)
+	monTok := e.login("mon@example.com", pw)
+	empTok := e.login("emp@example.com", pw)
+
+	code, pResp, raw := e.req("POST", "/api/v1/projects", pmTok, map[string]any{
+		"name":        "Reopen Project",
+		"description": "d",
+		"pm_id":       pmID,
+		"start":       "2026-01-01",
+		"end":         "2026-12-31",
+		"member_ids":  []int64{empID},
+	})
+	if code != 201 {
+		t.Fatalf("create project failed (%d): %s", code, string(raw))
+	}
+	var proj map[string]any
+	_ = json.Unmarshal(pResp.Data, &proj)
+	pid := int64(proj["id"].(float64))
+
+	// Reopening an active project -> 409 BAD_STATE (after 403 check for employee)
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/projects/%d/reopen", pid), empTok, nil)
+	if code != 403 {
+		t.Fatalf("expected 403 for employee reopening active project, got %d", code)
+	}
+	code, conflictResp, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/reopen", pid), monTok, nil)
+	if code != 409 || conflictResp.Code != "BAD_STATE" {
+		t.Fatalf("expected 409 BAD_STATE reopening active project, got code=%d bodyCode=%s", code, conflictResp.Code)
+	}
+
+	// End project, add a closing note, then reopen as monitor
+	code, _, raw = e.req("POST", fmt.Sprintf("/api/v1/projects/%d/end", pid), monTok, map[string]any{"note": "Done for now"})
+	if code != 200 {
+		t.Fatalf("end project failed (%d): %s", code, string(raw))
+	}
+	code, _, raw = e.req("POST", fmt.Sprintf("/api/v1/projects/%d/notes", pid), monTok, map[string]any{"body": "Closing note stays"})
+	if code != 201 {
+		t.Fatalf("add closing note failed (%d): %s", code, string(raw))
+	}
+
+	// Employee on done project -> 403
+	code, _, _ = e.req("POST", fmt.Sprintf("/api/v1/projects/%d/reopen", pid), empTok, nil)
+	if code != 403 {
+		t.Fatalf("expected 403 for employee reopening done project, got %d", code)
+	}
+
+	// 301-character note -> 422 on note
+	tooLong := strings.Repeat("a", 301)
+	code, noteErr, _ := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/reopen", pid), monTok, map[string]any{"note": tooLong})
+	if code != 422 || noteErr.Errors["note"] == nil {
+		t.Fatalf("expected 422 on note for 301 chars, got code=%d errs=%v", code, noteErr.Errors)
+	}
+
+	// Monitor reopens done project -> 200, state active, event done -> active with note, closing notes stay
+	code, reResp, raw := e.req("POST", fmt.Sprintf("/api/v1/projects/%d/reopen", pid), monTok, map[string]any{"note": "  Need phase 2  "})
+	if code != 200 {
+		t.Fatalf("monitor reopen failed (%d): %s", code, string(raw))
+	}
+	var reopened map[string]any
+	_ = json.Unmarshal(reResp.Data, &reopened)
+	if reopened["state"] != "active" {
+		t.Fatalf("expected state=active, got %v", reopened["state"])
+	}
+
+	code, hResp, _ := e.req("GET", fmt.Sprintf("/api/v1/projects/%d/history", pid), monTok, nil)
+	if code != 200 {
+		t.Fatalf("GET project history failed: %d", code)
+	}
+	var hist []map[string]any
+	_ = json.Unmarshal(hResp.Data, &hist)
+	last := hist[len(hist)-1]
+	if last["kind"] != "state" || last["from"] != "done" || last["to"] != "active" ||
+		last["note"] != "Need phase 2" || int64(last["actor_id"].(float64)) != monID {
+		t.Fatalf("unexpected reopen event: %v", last)
+	}
+
+	code, nResp, _ := e.req("GET", fmt.Sprintf("/api/v1/projects/%d/notes", pid), monTok, nil)
+	if code != 200 {
+		t.Fatalf("GET closing notes failed: %d", code)
+	}
+	var notes []map[string]any
+	_ = json.Unmarshal(nResp.Data, &notes)
+	if len(notes) != 1 || notes[0]["body"] != "Closing note stays" {
+		t.Fatalf("expected closing notes preserved after reopen, got %v", notes)
 	}
 }
 

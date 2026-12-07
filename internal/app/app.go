@@ -252,6 +252,7 @@ func (a *App) buildRouter() *chi.Mux {
 			p.Get("/projects/{id:[0-9]+}", a.Projects.HandleShow)
 			p.Patch("/projects/{id:[0-9]+}", a.Projects.HandleUpdate)
 			p.Post("/projects/{id:[0-9]+}/end", a.Projects.HandleEnd)
+			p.Post("/projects/{id:[0-9]+}/reopen", a.Projects.HandleReopen)
 			p.Get("/projects/{id:[0-9]+}/notes", a.Projects.HandleNotes)
 			p.Post("/projects/{id:[0-9]+}/notes", a.Projects.HandleAddNote)
 			p.Delete("/project-notes/{id:[0-9]+}", a.Projects.HandleDeleteNote)

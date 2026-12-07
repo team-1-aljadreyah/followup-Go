@@ -623,6 +623,60 @@ func (s *Service) HandleEnd(w http.ResponseWriter, r *http.Request) {
 	httpx.Success(w, updated.ToJSON())
 }
 
+func (s *Service) HandleReopen(w http.ResponseWriter, r *http.Request) {
+	u := httpx.UserFrom(r.Context())
+	id, err := httpx.URLInt64(r, "id")
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	p, err := access.ProjectForOrFail(r.Context(), s.db, u, id)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	if p.PMID != u.ID && !u.IsCEO() && u.Role != "monitor" {
+		httpx.HandleErr(w, r, httpx.ErrForbidden("api.projects.reopen_forbidden"))
+		return
+	}
+	if p.State != "done" {
+		httpx.HandleErr(w, r, httpx.ErrConflict("api.projects.not_done"))
+		return
+	}
+	body, err := httpx.DecodeMap(r)
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+	var note *string
+	if n := strings.TrimSpace(strVal(body["note"])); n != "" {
+		if support.RuneLen(n) > 300 {
+			httpx.HandleErr(w, r, httpx.ErrValidation("note", "api.projects.note_max"))
+			return
+		}
+		note = &n
+	}
+
+	nowStr := dbx.FormatDBTime(time.Now().UTC())
+	err = s.db.Tx(r.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(r.Context(), `UPDATE projects SET state = 'active', updated_at = ? WHERE id = ?`, nowStr, p.ID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(r.Context(), `INSERT INTO project_events (project_id, actor_id, kind, `+"`from`"+`, `+"`to`"+`, note, at) VALUES (?, ?, 'state', 'done', 'active', ?, ?)`,
+			p.ID, u.ID, note, nowStr)
+		return err
+	})
+	if err != nil {
+		httpx.HandleErr(w, r, err)
+		return
+	}
+
+	access.InvalidateProjectsCache()
+	updated, _ := access.LoadProject(r.Context(), s.db, id)
+	httpx.Success(w, updated.ToJSON())
+}
+
 func (s *Service) HandleNotes(w http.ResponseWriter, r *http.Request) {
 	u := httpx.UserFrom(r.Context())
 	id, err := httpx.URLInt64(r, "id")

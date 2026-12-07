@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	MaxFileBytes    = 10 * 1024 * 1024
+	MaxFileBytes    = 100 * 1024 * 1024
 	MaxFiles        = 30
 	MaxVoiceBytes   = 5 * 1024 * 1024
 	MaxVoiceSeconds = 300.0
@@ -290,10 +290,15 @@ func (s *Service) HandleUpload(ownerType string) http.HandlerFunc {
 			}
 		}
 
-		if err := r.ParseMultipartForm(MaxFileBytes + (1 << 20)); err != nil {
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
 			httpx.HandleErr(w, r, httpx.ErrValidation("file", "api.attachments.file_required"))
 			return
 		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 
 		rawVoice := strings.TrimSpace(r.FormValue("voice"))
 		file, hdr, err := r.FormFile("file")
@@ -427,6 +432,9 @@ func (s *Service) uploadRegular(ctx context.Context, u *store.User, ownerType st
 	}
 	if ext == "" || !AllowedExtensions[ext] {
 		return Record{}, httpx.ErrValidation("file", "api.attachments.type_not_allowed")
+	}
+	if hdr.Size > MaxFileBytes {
+		return Record{}, httpx.ErrValidation("file", "api.attachments.too_large")
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, MaxFileBytes+1))
 	if err != nil {
