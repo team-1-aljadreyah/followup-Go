@@ -968,6 +968,84 @@ func TestMonitorChoosesCEOToLeadNewProject(t *testing.T) {
 	}
 }
 
+func TestMonitorRenamesProject(t *testing.T) {
+	pw := "Password#1234"
+	e := newTestEnv(t)
+
+	pmID := e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
+	monID := e.seedUser("Monitor", "mon@example.com", "monitor", pw, nil, nil)
+	empID := e.seedUser("Emp", "emp@example.com", "employee", pw, nil, nil)
+
+	pmTok := e.login("pm@example.com", pw)
+	monTok := e.login("mon@example.com", pw)
+	empTok := e.login("emp@example.com", pw)
+
+	code, pResp, raw := e.req("POST", "/api/v1/projects", pmTok, map[string]any{
+		"name":        "Original Project",
+		"description": "Desc",
+		"pm_id":       pmID,
+		"start":       "2026-01-01",
+		"end":         "2026-12-31",
+		"member_ids":  []int64{empID},
+	})
+	if code != 201 {
+		t.Fatalf("create project failed (%d): %s", code, string(raw))
+	}
+	var proj map[string]any
+	_ = json.Unmarshal(pResp.Data, &proj)
+	pid := int64(proj["id"].(float64))
+
+	// 1. Monitor renames (name and name_en): 200, and details event has to = "name,name_en" with monitor as actor
+	code, upResp, raw := e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", pid), monTok, map[string]any{
+		"name":    "  Renamed Project  ",
+		"name_en": "Renamed EN",
+	})
+	if code != 200 {
+		t.Fatalf("monitor rename project failed (%d): %s", code, string(raw))
+	}
+	var updated map[string]any
+	_ = json.Unmarshal(upResp.Data, &updated)
+	if updated["name"] != "Renamed Project" || updated["name_en"] != "Renamed EN" {
+		t.Fatalf("unexpected renamed project: %v", updated)
+	}
+
+	code, hResp, _ := e.req("GET", fmt.Sprintf("/api/v1/projects/%d/history", pid), monTok, nil)
+	if code != 200 {
+		t.Fatalf("GET project history failed: %d", code)
+	}
+	var hist []map[string]any
+	_ = json.Unmarshal(hResp.Data, &hist)
+	last := hist[len(hist)-1]
+	if last["kind"] != "details" || last["to"] != "name,name_en" || int64(last["actor_id"].(float64)) != monID {
+		t.Fatalf("unexpected project details event: %v", last)
+	}
+
+	// 2. Monitor sends empty name: 422 on name
+	code, errResp, _ := e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", pid), monTok, map[string]any{
+		"name": "   ",
+	})
+	if code != 422 || errResp.Errors["name"] == nil {
+		t.Fatalf("expected 422 on name for empty name, got code=%d errs=%v", code, errResp.Errors)
+	}
+
+	// 3. Monitor sends name + description: 403
+	code, _, _ = e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", pid), monTok, map[string]any{
+		"name":        "Blocked",
+		"description": "Not allowed",
+	})
+	if code != 403 {
+		t.Fatalf("expected 403 when monitor sends description, got %d", code)
+	}
+
+	// 4. Employee renames: 403
+	code, _, _ = e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", pid), empTok, map[string]any{
+		"name": "Employee Rename",
+	})
+	if code != 403 {
+		t.Fatalf("expected 403 when employee renames project, got %d", code)
+	}
+}
+
 func toInt64List(v any) []int64 {
 	arr, ok := v.([]any)
 	if !ok {

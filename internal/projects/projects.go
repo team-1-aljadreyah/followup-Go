@@ -321,12 +321,24 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		httpx.HandleErr(w, r, err)
 		return
 	}
-	p, err := s.manageable(r.Context(), u, id)
+	patch, err := httpx.DecodeMap(r)
 	if err != nil {
 		httpx.HandleErr(w, r, err)
 		return
 	}
-	patch, err := httpx.DecodeMap(r)
+	nameOnly := true
+	for k := range patch {
+		if k != "name" && k != "name_en" {
+			nameOnly = false
+			break
+		}
+	}
+	var p *access.Project
+	if u.Role == "monitor" && nameOnly {
+		p, err = access.ProjectForOrFail(r.Context(), s.db, u, id)
+	} else {
+		p, err = s.manageable(r.Context(), u, id)
+	}
 	if err != nil {
 		httpx.HandleErr(w, r, err)
 		return
