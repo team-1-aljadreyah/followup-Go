@@ -159,7 +159,7 @@ var messages = map[string]pair{
 	"api.attachments.file_required":          {"اختر ملفاً للرفع.", "Choose a file to upload."},
 	"api.attachments.type_not_allowed":       {"هذا النوع من الملفات غير مسموح.", "This type of file isn't allowed."},
 	"api.attachments.empty_file":             {"الملف فارغ.", "The file is empty."},
-	"api.attachments.too_large":              {"الملف أكبر من الحد المسموح (100 م.ب).", "The file is over 100 MB."},
+	"api.attachments.too_large":              {"الملف أكبر من الحد المسموح (50 م.ب).", "The file is over 50 MB."},
 	"api.attachments.max_files":              {"الحد الأعلى :max ملفاً.", "At most :max files."},
 	"api.attachments.voice_message_only":     {"التسجيل الصوتي يُرسل في المحادثات فقط.", "Voice recordings go in chats only."},
 	"api.attachments.voice_duplicate":        {"في هذه الرسالة تسجيل صوتي من قبل.", "This message already has a recording."},

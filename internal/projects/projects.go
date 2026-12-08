@@ -219,9 +219,9 @@ func (s *Service) HandleCreate(w http.ResponseWriter, r *http.Request) {
 			usInt = 1
 		}
 		res, err := tx.ExecContext(r.Context(), `
-			INSERT INTO projects (code, name, name_en, description, pm_id, start, `+"`end`"+`, state, priority, uses_sprints, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, code, projName, projNameEn, desc, pmID, start, end, state, priority, usInt, nowStr, nowStr)
+			INSERT INTO projects (code, name, name_en, description, pm_id, created_by, start, `+"`end`"+`, state, priority, uses_sprints, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, code, projName, projNameEn, desc, pmID, u.ID, start, end, state, priority, usInt, nowStr, nowStr)
 		if err != nil {
 			return err
 		}
@@ -327,15 +327,23 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nameOnly := true
+	leaderOnly := true
 	for k := range patch {
 		if k != "name" && k != "name_en" {
 			nameOnly = false
-			break
+		}
+		if k != "pm_id" && k != "note" {
+			leaderOnly = false
 		}
 	}
 	var p *access.Project
 	if u.Role == "monitor" && nameOnly {
 		p, err = access.ProjectForOrFail(r.Context(), s.db, u, id)
+	} else if u.Role == "monitor" && leaderOnly {
+		p, err = access.ProjectForOrFail(r.Context(), s.db, u, id)
+		if err == nil && (p.CreatedBy == nil || *p.CreatedBy != u.ID) && !access.CanManageProjectSetup(u, p) {
+			err = httpx.ErrForbidden("api.projects.manage_forbidden")
+		}
 	} else {
 		p, err = s.manageable(r.Context(), u, id)
 	}
@@ -344,8 +352,9 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	canChangeLeader := u.IsCEO() || (u.Role == "monitor" && p.CreatedBy != nil && *p.CreatedBy == u.ID)
 	if _, hasPM := patch["pm_id"]; hasPM {
-		if toInt64Val(patch["pm_id"]) != p.PMID && !u.IsCEO() {
+		if toInt64Val(patch["pm_id"]) != p.PMID && !canChangeLeader {
 			httpx.HandleErr(w, r, httpx.ErrForbidden("api.projects.pm_change_forbidden"))
 			return
 		}
@@ -356,7 +365,8 @@ func (s *Service) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.checkFields(r.Context(), patch, p, false); err != nil {
+	allowCEO := u.Role == "monitor" && p.CreatedBy != nil && *p.CreatedBy == u.ID
+	if err := s.checkFields(r.Context(), patch, p, allowCEO); err != nil {
 		httpx.HandleErr(w, r, err)
 		return
 	}

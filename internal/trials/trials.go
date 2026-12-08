@@ -127,18 +127,34 @@ func (tk trialTaskRow) toJSON() map[string]any {
 	})
 }
 
+func canUseTrials(u *store.User) bool {
+	return u.Role == "monitor" || u.IsCEO()
+}
+
 func (s *Service) HandleIndex(w http.ResponseWriter, r *http.Request) {
 	u := httpx.UserFrom(r.Context())
-	if u.Role != "monitor" {
+	if !canUseTrials(u) {
 		httpx.HandleErr(w, r, httpx.ErrForbidden("api.trials.forbidden"))
 		return
 	}
-	rows, err := s.db.QueryContext(r.Context(), `
-		SELECT id, name, goal, started_on, status, ended_on, created_by, created_at
-		FROM trial_teams
-		WHERE created_by = ?
-		ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, created_at DESC, id DESC
-	`, u.ID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if u.IsCEO() {
+		rows, err = s.db.QueryContext(r.Context(), `
+			SELECT id, name, goal, started_on, status, ended_on, created_by, created_at
+			FROM trial_teams
+			ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, created_at DESC, id DESC
+		`)
+	} else {
+		rows, err = s.db.QueryContext(r.Context(), `
+			SELECT id, name, goal, started_on, status, ended_on, created_by, created_at
+			FROM trial_teams
+			WHERE created_by = ?
+			ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, created_at DESC, id DESC
+		`, u.ID)
+	}
 	if err != nil {
 		httpx.HandleErr(w, r, err)
 		return
@@ -197,7 +213,7 @@ func (s *Service) HandleIndex(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) HandleCreateTeam(w http.ResponseWriter, r *http.Request) {
 	u := httpx.UserFrom(r.Context())
-	if u.Role != "monitor" {
+	if !canUseTrials(u) {
 		httpx.HandleErr(w, r, httpx.ErrForbidden("api.trials.forbidden"))
 		return
 	}
@@ -682,7 +698,7 @@ func (s *Service) HandleAddEntry(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) HandleDeleteEntry(w http.ResponseWriter, r *http.Request) {
 	u := httpx.UserFrom(r.Context())
-	if u.Role != "monitor" {
+	if !canUseTrials(u) {
 		httpx.HandleErr(w, r, httpx.ErrForbidden("api.trials.forbidden"))
 		return
 	}
@@ -699,7 +715,7 @@ func (s *Service) HandleDeleteEntry(w http.ResponseWriter, r *http.Request) {
 		INNER JOIN trial_teams tt ON tt.id = tm.team_id
 		WHERE te.id = ?
 	`, eid).Scan(&createdBy)
-	if err == sql.ErrNoRows || createdBy != u.ID {
+	if err == sql.ErrNoRows || (!u.IsCEO() && createdBy != u.ID) {
 		httpx.HandleErr(w, r, httpx.ErrNotFound("api.trials.entry_not_found"))
 		return
 	}
@@ -868,19 +884,19 @@ func (s *Service) HandleDeleteTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) loadTeamFor(ctx context.Context, u *store.User, id int64) (teamRow, error) {
-	if u.Role != "monitor" {
+	if !canUseTrials(u) {
 		return teamRow{}, httpx.ErrForbidden("api.trials.forbidden")
 	}
 	row := s.db.QueryRowContext(ctx, `SELECT id, name, goal, started_on, status, ended_on, created_by, created_at FROM trial_teams WHERE id = ?`, id)
 	t, err := scanTeam(row)
-	if err != nil || t.createdBy != u.ID {
+	if err != nil || (!u.IsCEO() && t.createdBy != u.ID) {
 		return teamRow{}, httpx.ErrNotFound("api.trials.not_found")
 	}
 	return t, nil
 }
 
 func (s *Service) loadMemberFor(ctx context.Context, u *store.User, mid int64) (memberRow, error) {
-	if u.Role != "monitor" {
+	if !canUseTrials(u) {
 		return memberRow{}, httpx.ErrForbidden("api.trials.forbidden")
 	}
 	var m memberRow
@@ -894,7 +910,7 @@ func (s *Service) loadMemberFor(ctx context.Context, u *store.User, mid int64) (
 		INNER JOIN trial_teams tt ON tt.id = tm.team_id
 		WHERE tm.id = ?
 	`, mid).Scan(&m.id, &m.teamID, &uid, &m.name, &m.specialty, &ph, &em, &jRaw, &m.decision, &crRaw, &createdBy)
-	if err != nil || createdBy != u.ID {
+	if err != nil || (!u.IsCEO() && createdBy != u.ID) {
 		return m, httpx.ErrNotFound("api.trials.member_not_found")
 	}
 	if uid.Valid && uid.Int64 > 0 {
@@ -917,7 +933,7 @@ func (s *Service) loadMemberFor(ctx context.Context, u *store.User, mid int64) (
 }
 
 func (s *Service) loadTaskFor(ctx context.Context, u *store.User, tkid int64) (trialTaskRow, error) {
-	if u.Role != "monitor" {
+	if !canUseTrials(u) {
 		return trialTaskRow{}, httpx.ErrForbidden("api.trials.forbidden")
 	}
 	var tk trialTaskRow
@@ -931,7 +947,7 @@ func (s *Service) loadTaskFor(ctx context.Context, u *store.User, tkid int64) (t
 		INNER JOIN trial_teams tt ON tt.id = ttk.team_id
 		WHERE ttk.id = ?
 	`, tkid).Scan(&tk.id, &tk.teamID, &tk.title, &note, &mid, &dueRaw, &tk.status, &doneRaw, &tk.createdBy, &crRaw, &createdBy)
-	if err != nil || createdBy != u.ID {
+	if err != nil || (!u.IsCEO() && createdBy != u.ID) {
 		return tk, httpx.ErrNotFound("api.trials.task_not_found")
 	}
 	if note.Valid && note.String != "" {

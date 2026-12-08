@@ -639,10 +639,14 @@ func TestAvatarsChatCelebrationsTrialsMonitoringAdminSearchGithubReminders(t *te
 		t.Fatalf("mark celebration seen failed: %d", code)
 	}
 
-	// 3. Trials (monitor only, creator isolated)
-	code, _, _ = e.req("GET", "/api/v1/trials", ceoTok, nil)
+	// 3. Trials (monitor & ceo; monitors are creator isolated; others get 403)
+	code, _, _ = e.req("GET", "/api/v1/trials", empTok, nil)
 	if code != 403 {
-		t.Fatalf("expected 403 for CEO accessing trials, got %d", code)
+		t.Fatalf("expected 403 for employee accessing trials, got %d", code)
+	}
+	code, _, _ = e.req("GET", "/api/v1/trials", ceoTok, nil)
+	if code != 200 {
+		t.Fatalf("expected 200 for CEO accessing trials, got %d", code)
 	}
 	code, trResp, raw := e.req("POST", "/api/v1/trials", mon1Tok, map[string]any{
 		"name":       "Backend Cohort",

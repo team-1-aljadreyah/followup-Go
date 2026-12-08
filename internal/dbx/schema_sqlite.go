@@ -144,6 +144,7 @@ var sqliteStatements = []string{
 		name_en TEXT,
 		description TEXT NOT NULL,
 		pm_id INTEGER NOT NULL REFERENCES users(id),
+		created_by INTEGER REFERENCES users(id),
 		start TEXT NOT NULL,
 		"end" TEXT NOT NULL,
 		state TEXT NOT NULL DEFAULT 'active',

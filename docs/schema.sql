@@ -786,6 +786,7 @@ CREATE TABLE `projects` (
   `name_en` varchar(120) DEFAULT NULL,
   `description` text NOT NULL,
   `pm_id` bigint(20) unsigned NOT NULL,
+  `created_by` bigint(20) unsigned DEFAULT NULL,
   `start` date NOT NULL,
   `end` date NOT NULL,
   `state` enum('planned','active','paused','done') NOT NULL DEFAULT 'active',
@@ -796,10 +797,12 @@ CREATE TABLE `projects` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `projects_code_unique` (`code`),
   KEY `projects_pm_id_foreign` (`pm_id`),
+  KEY `projects_created_by_foreign` (`created_by`),
   KEY `projects_start_index` (`start`),
   KEY `projects_end_index` (`end`),
   KEY `projects_state_index` (`state`),
-  CONSTRAINT `projects_pm_id_foreign` FOREIGN KEY (`pm_id`) REFERENCES `users` (`id`)
+  CONSTRAINT `projects_pm_id_foreign` FOREIGN KEY (`pm_id`) REFERENCES `users` (`id`),
+  CONSTRAINT `projects_created_by_foreign` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB AUTO_INCREMENT=12 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 DROP TABLE IF EXISTS `push_subscriptions`;

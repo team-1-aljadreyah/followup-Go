@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	MaxFileBytes    = 100 * 1024 * 1024
+	MaxFileBytes    = 50 * 1024 * 1024
 	MaxFiles        = 30
 	MaxVoiceBytes   = 5 * 1024 * 1024
 	MaxVoiceSeconds = 300.0
@@ -42,7 +42,7 @@ const (
 var AllowedExtensions = map[string]bool{
 	"png": true, "jpg": true, "jpeg": true, "gif": true, "webp": true,
 	"pdf": true, "doc": true, "docx": true, "xls": true, "xlsx": true, "ppt": true, "pptx": true,
-	"txt": true, "csv": true, "md": true, "zip": true,
+	"txt": true, "csv": true, "md": true, "zip": true, "jam": true,
 }
 
 var VoiceExtensions = map[string]bool{
@@ -59,6 +59,7 @@ var CanonicalMimes = map[string]string{
 	"ppt":  "application/vnd.ms-powerpoint",
 	"pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 	"txt":  "text/plain", "csv": "text/csv", "md": "text/markdown", "zip": "application/zip",
+	"jam":  "application/octet-stream",
 }
 
 var VoiceMimes = map[string]string{

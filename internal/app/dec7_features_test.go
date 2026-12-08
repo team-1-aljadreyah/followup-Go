@@ -644,11 +644,13 @@ func TestTrialTasksAndDeleteTeam(t *testing.T) {
 	e.seedUser("CEO", "ceo@example.com", "ceo", pw, nil, nil)
 	mon1ID := e.seedUser("Monitor 1", "mon1@example.com", "monitor", pw, nil, nil)
 	_ = e.seedUser("Monitor 2", "mon2@example.com", "monitor", pw, nil, nil)
+	_ = e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
 	empID := e.seedUser("Emp", "emp@example.com", "employee", pw, nil, nil)
 
 	ceoTok := e.login("ceo@example.com", pw)
 	mon1Tok := e.login("mon1@example.com", pw)
 	mon2Tok := e.login("mon2@example.com", pw)
+	pmTok := e.login("pm@example.com", pw)
 	empTok := e.login("emp@example.com", pw)
 
 	code, t1Resp, _ := e.req("POST", "/api/v1/trials", mon1Tok, map[string]any{"name": "Team A", "started_on": "2026-11-01"})
@@ -809,8 +811,8 @@ func TestTrialTasksAndDeleteTeam(t *testing.T) {
 		t.Fatalf("expected 422 on status, got %d %v", code, e4.Errors)
 	}
 
-	// Owner rule: CEO and employee get 403; mon2 gets 404
-	for _, tok := range []string{ceoTok, empTok} {
+	// Owner rule: PM and employee get 403; mon2 gets 404; CEO sees and manages every monitor's trial teams
+	for _, tok := range []string{pmTok, empTok} {
 		if c, _, _ := e.req("POST", fmt.Sprintf("/api/v1/trials/%d/tasks", t1ID), tok, map[string]any{"title": "x"}); c != 403 {
 			t.Fatalf("expected 403 adding trial task, got %d", c)
 		}
@@ -819,6 +821,28 @@ func TestTrialTasksAndDeleteTeam(t *testing.T) {
 		}
 		if c, _, _ := e.req("DELETE", fmt.Sprintf("/api/v1/trials/%d", t1ID), tok, nil); c != 403 {
 			t.Fatalf("expected 403 deleting trial team, got %d", c)
+		}
+	}
+	if c, ceoListResp, _ := e.req("GET", "/api/v1/trials", ceoTok, nil); c != 200 {
+		t.Fatalf("expected 200 for CEO GET /trials, got %d", c)
+	} else {
+		var ceoTeams []map[string]any
+		_ = json.Unmarshal(ceoListResp.Data, &ceoTeams)
+		if len(ceoTeams) != 2 {
+			t.Fatalf("expected CEO to see all 2 monitor trial teams, got %d", len(ceoTeams))
+		}
+	}
+	if c, _, _ := e.req("GET", fmt.Sprintf("/api/v1/trials/%d", t1ID), ceoTok, nil); c != 200 {
+		t.Fatalf("expected 200 for CEO GET /trials/%d, got %d", t1ID, c)
+	}
+	if c, ceoTkResp, raw := e.req("POST", fmt.Sprintf("/api/v1/trials/%d/tasks", t1ID), ceoTok, map[string]any{"title": "CEO Task"}); c != 201 {
+		t.Fatalf("expected 201 for CEO adding trial task, got %d: %s", c, string(raw))
+	} else {
+		var ceoTk map[string]any
+		_ = json.Unmarshal(ceoTkResp.Data, &ceoTk)
+		ceoTkID := int64(ceoTk["id"].(float64))
+		if dc, _, _ := e.req("DELETE", fmt.Sprintf("/api/v1/trials/tasks/%d", ceoTkID), ceoTok, nil); dc != 200 {
+			t.Fatalf("expected 200 for CEO deleting trial task, got %d", dc)
 		}
 	}
 	if c, _, _ := e.req("POST", fmt.Sprintf("/api/v1/trials/%d/tasks", t1ID), mon2Tok, map[string]any{"title": "x"}); c != 404 {
@@ -1052,9 +1076,9 @@ func TestMonitorRenamesProject(t *testing.T) {
 	}
 }
 
-func TestAttachmentUploadLimit100MB(t *testing.T) {
-	if attachments.MaxFileBytes != 100*1024*1024 {
-		t.Fatalf("expected MaxFileBytes=100MB, got %d", attachments.MaxFileBytes)
+func TestAttachmentUploadLimit50MBAndJam(t *testing.T) {
+	if attachments.MaxFileBytes != 50*1024*1024 {
+		t.Fatalf("expected MaxFileBytes=50MB, got %d", attachments.MaxFileBytes)
 	}
 	pw := "Password#1234"
 	e := newTestEnv(t)
@@ -1106,18 +1130,51 @@ func TestAttachmentUploadLimit100MB(t *testing.T) {
 		return resp.StatusCode, parsed, body
 	}
 
-	// >10 MB upload (11 MB) succeeds under the new 100 MB limit
-	elevenMB := bytes.Repeat([]byte("a"), 11*1024*1024)
-	code, _, raw = uploadBytes("eleven.txt", elevenMB)
+	// 40 MB upload succeeds under the 50 MB limit
+	fortyMB := bytes.Repeat([]byte("a"), 40*1024*1024)
+	code, _, raw = uploadBytes("forty.txt", fortyMB)
 	if code != 201 {
-		t.Fatalf("expected 201 for 11 MB upload, got %d: %s", code, string(raw))
+		t.Fatalf("expected 201 for 40 MB upload, got %d: %s", code, string(raw))
 	}
 
-	// >100 MB upload (100 MB + 1 byte) fails with 422 on file mentioning 100 MB
-	over100MB := bytes.Repeat([]byte("a"), 100*1024*1024+1)
-	code, errResp, raw := uploadBytes("over.txt", over100MB)
-	if code != 422 || errResp.Errors["file"] == nil || !strings.Contains(fmt.Sprint(errResp.Errors["file"]), "100 MB") {
-		t.Fatalf("expected 422 on file with 100 MB message, got code=%d raw=%s", code, string(raw))
+	// 51 MB upload fails with 422 on file mentioning 50 MB
+	fiftyOneMB := bytes.Repeat([]byte("a"), 51*1024*1024)
+	code, errResp, raw := uploadBytes("over.txt", fiftyOneMB)
+	if code != 422 || errResp.Errors["file"] == nil || !strings.Contains(fmt.Sprint(errResp.Errors["file"]), "50 MB") {
+		t.Fatalf("expected 422 on file with 50 MB message, got code=%d raw=%s", code, string(raw))
+	}
+
+	// Empty file fails with 422
+	code, emptyResp, _ := uploadBytes("empty.txt", []byte{})
+	if code != 422 || emptyResp.Errors["file"] == nil {
+		t.Fatalf("expected 422 on empty file, got %d %v", code, emptyResp.Errors)
+	}
+
+	// notes.jam succeeds (201) and downloads as attachment with application/octet-stream
+	code, jamResp, raw := uploadBytes("notes.jam", []byte{0x01, 0x02, 0x03, 0x04})
+	if code != 201 {
+		t.Fatalf("expected 201 for notes.jam, got %d: %s", code, string(raw))
+	}
+	var jamObj map[string]any
+	_ = json.Unmarshal(jamResp.Data, &jamObj)
+	if jamObj["mime"] != "application/octet-stream" {
+		t.Fatalf("expected application/octet-stream for .jam, got %v", jamObj["mime"])
+	}
+	dlReq, _ := http.NewRequest("GET", jamObj["url"].(string), nil)
+	dlReq.Header.Set("Origin", "https://follow.ama8.uk")
+	dlResp, err := http.DefaultClient.Do(dlReq)
+	if err != nil {
+		t.Fatalf("download .jam failed: %v", err)
+	}
+	_ = dlResp.Body.Close()
+	if dlResp.StatusCode != 200 || !strings.Contains(dlResp.Header.Get("Content-Disposition"), "attachment") {
+		t.Fatalf("expected 200 attachment download for .jam, got status=%d disp=%q", dlResp.StatusCode, dlResp.Header.Get("Content-Disposition"))
+	}
+
+	// notes.exe still fails with 422
+	code, exeResp, _ := uploadBytes("notes.exe", []byte("MZ\x90\x00"))
+	if code != 422 || exeResp.Errors["file"] == nil {
+		t.Fatalf("expected 422 for notes.exe, got %d %v", code, exeResp.Errors)
 	}
 }
 
@@ -1212,6 +1269,170 @@ func TestReopenCompletedProject(t *testing.T) {
 	_ = json.Unmarshal(nResp.Data, &notes)
 	if len(notes) != 1 || notes[0]["body"] != "Closing note stays" {
 		t.Fatalf("expected closing notes preserved after reopen, got %v", notes)
+	}
+}
+
+func TestProjectCreatedByAndMonitorChangesLeader(t *testing.T) {
+	pw := "Password#1234"
+	e := newTestEnv(t)
+
+	ceoID := e.seedUser("CEO", "ceo@example.com", "ceo", pw, nil, nil)
+	pmID := e.seedUser("PM", "pm@example.com", "pm", pw, nil, nil)
+	leadID := e.seedUser("Lead", "lead@example.com", "lead", pw, nil, nil)
+	monID := e.seedUser("Monitor", "mon@example.com", "monitor", pw, nil, nil)
+	empID := e.seedUser("Emp", "emp@example.com", "employee", pw, nil, nil)
+
+	ceoTok := e.login("ceo@example.com", pw)
+	monTok := e.login("mon@example.com", pw)
+
+	// 1. Monitor creates a project -> created_by = her id (in create, list, show)
+	code, pResp, raw := e.req("POST", "/api/v1/projects", monTok, map[string]any{
+		"name":        "Monitor Owned Project",
+		"description": "d",
+		"pm_id":       pmID,
+		"start":       "2026-01-01",
+		"end":         "2026-12-31",
+		"member_ids":  []int64{empID},
+	})
+	if code != 201 {
+		t.Fatalf("monitor create project failed (%d): %s", code, string(raw))
+	}
+	var monProj map[string]any
+	_ = json.Unmarshal(pResp.Data, &monProj)
+	monPID := int64(monProj["id"].(float64))
+	if int64(monProj["created_by"].(float64)) != monID {
+		t.Fatalf("expected created_by=%d on create, got %v", monID, monProj["created_by"])
+	}
+
+	code, listResp, _ := e.req("GET", "/api/v1/projects", monTok, nil)
+	if code != 200 {
+		t.Fatalf("GET /projects failed: %d", code)
+	}
+	var plist []map[string]any
+	_ = json.Unmarshal(listResp.Data, &plist)
+	if len(plist) != 1 || int64(plist[0]["created_by"].(float64)) != monID {
+		t.Fatalf("expected created_by=%d in GET /projects, got %v", monID, plist)
+	}
+
+	// 2. Monitor changes pm_id on her own project to a lead, then to the CEO, with note -> 200
+	code, up1Resp, raw := e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", monPID), monTok, map[string]any{
+		"pm_id": leadID,
+		"note":  "Lead takes over",
+	})
+	if code != 200 {
+		t.Fatalf("monitor change pm_id to lead failed (%d): %s", code, string(raw))
+	}
+	var up1 map[string]any
+	_ = json.Unmarshal(up1Resp.Data, &up1)
+	if int64(up1["pm_id"].(float64)) != leadID || int64(up1["created_by"].(float64)) != monID {
+		t.Fatalf("unexpected project after leader change to lead: %v", up1)
+	}
+	mems1 := toInt64List(up1["member_ids"])
+	hasOldPM, hasNewLead := false, false
+	for _, mid := range mems1 {
+		if mid == pmID {
+			hasOldPM = true
+		}
+		if mid == leadID {
+			hasNewLead = true
+		}
+	}
+	if !hasOldPM || !hasNewLead {
+		t.Fatalf("expected old PM (%d) and new lead (%d) in member_ids, got %v", pmID, leadID, mems1)
+	}
+
+	code, up2Resp, raw := e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", monPID), monTok, map[string]any{
+		"pm_id": ceoID,
+		"note":  "CEO leads directly",
+	})
+	if code != 200 {
+		t.Fatalf("monitor change pm_id to CEO failed (%d): %s", code, string(raw))
+	}
+	var up2 map[string]any
+	_ = json.Unmarshal(up2Resp.Data, &up2)
+	if int64(up2["pm_id"].(float64)) != ceoID {
+		t.Fatalf("expected pm_id=%d, got %v", ceoID, up2["pm_id"])
+	}
+
+	// Verify pm history event, audit log, and project_pm notification
+	code, hResp, _ := e.req("GET", fmt.Sprintf("/api/v1/projects/%d/history", monPID), monTok, nil)
+	if code != 200 {
+		t.Fatalf("GET history failed: %d", code)
+	}
+	var hist []map[string]any
+	_ = json.Unmarshal(hResp.Data, &hist)
+	last := hist[len(hist)-1]
+	if last["kind"] != "pm" || last["from"] != fmt.Sprint(leadID) || last["to"] != fmt.Sprint(ceoID) ||
+		last["note"] != "CEO leads directly" || int64(last["actor_id"].(float64)) != monID {
+		t.Fatalf("unexpected pm history event: %v", last)
+	}
+	var auditActor int64
+	_ = e.db.QueryRow(`SELECT actor_id FROM audit_logs WHERE action = 'project_pm_changed' AND target_id = ? ORDER BY id DESC LIMIT 1`, monPID).Scan(&auditActor)
+	if auditActor != monID {
+		t.Fatalf("expected audit actor=%d, got %d", monID, auditActor)
+	}
+	var pmNotifCnt int
+	_ = e.db.QueryRow(`SELECT COUNT(*) FROM notifications WHERE kind = 'project_pm' AND project_id = ? AND user_id = ?`, monPID, ceoID).Scan(&pmNotifCnt)
+	if pmNotifCnt == 0 {
+		t.Fatalf("expected project_pm notification for new leader CEO")
+	}
+
+	// 3. Monitor picks an employee -> 422 on pm_id
+	code, empErr, _ := e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", monPID), monTok, map[string]any{
+		"pm_id": empID,
+	})
+	if code != 422 || empErr.Errors["pm_id"] == nil {
+		t.Fatalf("expected 422 on pm_id for employee, got code=%d errs=%v", code, empErr.Errors)
+	}
+
+	// 4. Monitor sends pm_id + description on her own project -> 403
+	code, _, _ = e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", monPID), monTok, map[string]any{
+		"pm_id":       pmID,
+		"description": "Not allowed",
+	})
+	if code != 403 {
+		t.Fatalf("expected 403 when monitor sends pm_id + description, got %d", code)
+	}
+
+	// 5. Monitor on a project the CEO created -> 403
+	code, ceoProjResp, raw := e.req("POST", "/api/v1/projects", ceoTok, map[string]any{
+		"name":        "CEO Created Project",
+		"description": "d",
+		"pm_id":       pmID,
+		"start":       "2026-01-01",
+		"end":         "2026-12-31",
+	})
+	if code != 201 {
+		t.Fatalf("CEO create project failed (%d): %s", code, string(raw))
+	}
+	var ceoProj map[string]any
+	_ = json.Unmarshal(ceoProjResp.Data, &ceoProj)
+	ceoPID := int64(ceoProj["id"].(float64))
+	if int64(ceoProj["created_by"].(float64)) != ceoID {
+		t.Fatalf("expected created_by=%d on CEO project, got %v", ceoID, ceoProj["created_by"])
+	}
+	code, _, _ = e.req("PATCH", fmt.Sprintf("/api/v1/projects/%d", ceoPID), monTok, map[string]any{
+		"pm_id": leadID,
+	})
+	if code != 403 {
+		t.Fatalf("expected 403 when monitor changes pm_id on CEO-created project, got %d", code)
+	}
+
+	// 6. Backfill check: clearing created_by on monPID and running EnsureChatExtensions restores it from project_events
+	if _, err := e.db.Exec(`UPDATE projects SET created_by = NULL WHERE id = ?`, monPID); err != nil {
+		t.Fatalf("clear created_by failed: %v", err)
+	}
+	if err := e.db.EnsureChatExtensions(context.Background()); err != nil {
+		t.Fatalf("EnsureChatExtensions failed: %v", err)
+	}
+	code, showResp, _ := e.req("GET", fmt.Sprintf("/api/v1/projects/%d", monPID), monTok, nil)
+	if code != 200 {
+		t.Fatalf("GET project after backfill failed: %d", code)
+	}
+	var shown map[string]any
+	_ = json.Unmarshal(showResp.Data, &shown)
+	if int64(shown["created_by"].(float64)) != monID {
+		t.Fatalf("expected backfilled created_by=%d, got %v", monID, shown["created_by"])
 	}
 }
 

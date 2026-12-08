@@ -125,6 +125,27 @@ func (d *DB) EnsureChatExtensions(ctx context.Context) error {
 		}
 	}
 
+	err = d.QueryRowContext(ctx, `SELECT created_by FROM projects LIMIT 1`).Scan(&dummy)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "unknown column") || strings.Contains(msg, "no such column") {
+			ddl := `ALTER TABLE projects ADD COLUMN created_by bigint(20) unsigned NULL DEFAULT NULL`
+			if d.IsSQLite() {
+				ddl = `ALTER TABLE projects ADD COLUMN created_by INTEGER REFERENCES users(id)`
+			}
+			if _, aerr := d.ExecContext(ctx, ddl); aerr != nil && !isDuplicateColErr(aerr) {
+				return fmt.Errorf("add projects.created_by: %w", aerr)
+			}
+		}
+	}
+	if _, uerr := d.ExecContext(ctx, `
+		UPDATE projects
+		SET created_by = (SELECT actor_id FROM project_events WHERE project_id = projects.id AND kind = 'created' ORDER BY id ASC LIMIT 1)
+		WHERE created_by IS NULL
+	`); uerr != nil {
+		return fmt.Errorf("backfill projects.created_by: %w", uerr)
+	}
+
 	if d.IsSQLite() {
 		for _, stmt := range []string{
 			`CREATE TABLE IF NOT EXISTS message_reactions (

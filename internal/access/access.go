@@ -36,6 +36,7 @@ type Project struct {
 	NameEn      *string
 	Description string
 	PMID        int64
+	CreatedBy   *int64
 	Start       string
 	End         string
 	State       string
@@ -127,6 +128,7 @@ func (p *Project) ToJSON() map[string]any {
 		"name_en":      p.NameEn,
 		"description":  p.Description,
 		"pm_id":        p.PMID,
+		"created_by":   p.CreatedBy,
 		"member_ids":   memberIDs,
 		"start":        p.Start,
 		"end":          p.End,
@@ -162,6 +164,10 @@ func cloneProject(p *Project) *Project {
 		v := *p.NameEn
 		cp.NameEn = &v
 	}
+	if p.CreatedBy != nil {
+		v := *p.CreatedBy
+		cp.CreatedBy = &v
+	}
 	cp.MemberIDs = append([]int64(nil), p.MemberIDs...)
 	cp.Statuses = append([]ProjectStatus(nil), p.Statuses...)
 	cp.Phases = append([]ProjectPhase(nil), p.Phases...)
@@ -183,7 +189,7 @@ func LoadAllProjects(ctx context.Context, db *dbx.DB) ([]*Project, error) {
 	}
 
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, code, name, name_en, description, pm_id, start, `+"`end`"+`, state, priority, uses_sprints
+		SELECT id, code, name, name_en, description, pm_id, created_by, start, `+"`end`"+`, state, priority, uses_sprints
 		FROM projects ORDER BY id ASC
 	`)
 	if err != nil {
@@ -248,14 +254,15 @@ func LoadProject(ctx context.Context, db *dbx.DB, id int64) (*Project, error) {
 	}
 
 	row := db.QueryRowContext(ctx, `
-		SELECT id, code, name, name_en, description, pm_id, start, `+"`end`"+`, state, priority, uses_sprints
+		SELECT id, code, name, name_en, description, pm_id, created_by, start, `+"`end`"+`, state, priority, uses_sprints
 		FROM projects WHERE id = ?
 	`, id)
 	var p Project
 	var nameEn sql.NullString
+	var createdBy sql.NullInt64
 	var startRaw, endRaw any
 	var usesInt int
-	err := row.Scan(&p.ID, &p.Code, &p.Name, &nameEn, &p.Description, &p.PMID, &startRaw, &endRaw, &p.State, &p.Priority, &usesInt)
+	err := row.Scan(&p.ID, &p.Code, &p.Name, &nameEn, &p.Description, &p.PMID, &createdBy, &startRaw, &endRaw, &p.State, &p.Priority, &usesInt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -265,6 +272,10 @@ func LoadProject(ctx context.Context, db *dbx.DB, id int64) (*Project, error) {
 	if nameEn.Valid && nameEn.String != "" {
 		v := nameEn.String
 		p.NameEn = &v
+	}
+	if createdBy.Valid && createdBy.Int64 > 0 {
+		v := createdBy.Int64
+		p.CreatedBy = &v
 	}
 	if s := dbx.ParseDateOnly(startRaw); s != nil {
 		p.Start = *s
@@ -283,14 +294,19 @@ func LoadProject(ctx context.Context, db *dbx.DB, id int64) (*Project, error) {
 func scanProjectRow(rows *sql.Rows) (*Project, error) {
 	var p Project
 	var nameEn sql.NullString
+	var createdBy sql.NullInt64
 	var startRaw, endRaw any
 	var usesInt int
-	if err := rows.Scan(&p.ID, &p.Code, &p.Name, &nameEn, &p.Description, &p.PMID, &startRaw, &endRaw, &p.State, &p.Priority, &usesInt); err != nil {
+	if err := rows.Scan(&p.ID, &p.Code, &p.Name, &nameEn, &p.Description, &p.PMID, &createdBy, &startRaw, &endRaw, &p.State, &p.Priority, &usesInt); err != nil {
 		return nil, err
 	}
 	if nameEn.Valid && nameEn.String != "" {
 		v := nameEn.String
 		p.NameEn = &v
+	}
+	if createdBy.Valid && createdBy.Int64 > 0 {
+		v := createdBy.Int64
+		p.CreatedBy = &v
 	}
 	if s := dbx.ParseDateOnly(startRaw); s != nil {
 		p.Start = *s
