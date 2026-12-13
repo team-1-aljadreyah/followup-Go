@@ -48,7 +48,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
@@ -59,15 +59,19 @@ jobs:
           go version
           installed=$(go env GOVERSION)
           floor=1.26.12
+
           if [[ $(printf '%s\n' "$floor" "${installed#go}" | sort -V | head -n1) != "$floor" ]]; then
             echo "::error::Go $floor or newer is required"
             exit 1
           fi
+
           minor=$(awk '$1 == "go" {print $2}' go.mod | cut -d. -f1,2)
+
           test "$minor.x" = "$GO_VERSION" || {
             echo "::error::Align GO_VERSION in ci.yml with go.mod"
             exit 1
           }
+
           go mod download
           go mod verify
           git diff --exit-code -- go.mod go.sum
@@ -85,7 +89,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
@@ -95,7 +99,9 @@ jobs:
         run: |
           go test -mod=readonly -count=1 -timeout=12m -covermode=atomic \
             -coverpkg=./internal/... -coverprofile="$RUNNER_TEMP/coverage.out" ./...
+
           go tool cover -func="$RUNNER_TEMP/coverage.out" > "$RUNNER_TEMP/coverage.txt"
+
           echo '### Internal package coverage' >> "$GITHUB_STEP_SUMMARY"
           tail -n 1 "$RUNNER_TEMP/coverage.txt" >> "$GITHUB_STEP_SUMMARY"
 
@@ -112,7 +118,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
@@ -135,12 +141,13 @@ jobs:
             arch: arm64
           - os: windows
             arch: amd64
+
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
@@ -153,9 +160,12 @@ jobs:
         run: |
           out="$RUNNER_TEMP/build"
           mkdir -p "$out"
+
           ext=$(go env GOEXE)
+
           go build -mod=readonly -trimpath -o "$out/followapi$ext" ./cmd/server
           go build -mod=readonly -trimpath -o "$out/followapi-cli$ext" ./cmd/cli
+
           for binary in "$out"/*; do
             test -s "$binary"
             file "$binary"
@@ -173,7 +183,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
@@ -197,8 +207,10 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+
           schema="$GITHUB_WORKSPACE/docs/schema.sql"
           cd "$RUNNER_TEMP"
+
           export STORAGE_ROOT="$RUNNER_TEMP/storage"
 
           APP_KEY=$(openssl rand -hex 32)
@@ -206,12 +218,16 @@ jobs:
           password=$(openssl rand -hex 20)
 
           export APP_KEY DB_PASSWORD
+
           echo "::add-mask::$APP_KEY"
           echo "::add-mask::$DB_PASSWORD"
           echo "::add-mask::$password"
 
-          export MYSQL_DATABASE="$DB_DATABASE" MYSQL_USER="$DB_USERNAME" MYSQL_PASSWORD="$DB_PASSWORD"
+          export MYSQL_DATABASE="$DB_DATABASE"
+          export MYSQL_USER="$DB_USERNAME"
+          export MYSQL_PASSWORD="$DB_PASSWORD"
           export MYSQL_ROOT_PASSWORD
+
           MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)
           echo "::add-mask::$MYSQL_ROOT_PASSWORD"
 
@@ -223,8 +239,10 @@ jobs:
               kill -TERM "$pid" 2>/dev/null || true
               wait "$pid" || true
             fi
+
             docker rm -f "$container" >/dev/null 2>&1 || true
           }
+
           trap cleanup EXIT
 
           # The dump contains DROP TABLE. Only import inside this job's container.
@@ -234,7 +252,9 @@ jobs:
           }
 
           for _ in {1..60}; do
-            if db -e 'SELECT 1' </dev/null >/dev/null 2>&1; then break; fi
+            if db -e 'SELECT 1' </dev/null >/dev/null 2>&1; then
+              break
+            fi
             sleep 2
           done
 
@@ -242,6 +262,7 @@ jobs:
           db < "$schema"
 
           email=ci-ceo@example.invalid
+
           printf '%s\n%s\n' "$password" "$password" | ./cli create-ceo \
             --email="$email" --name="CI Executive" --name-en="CI Executive" --title=CEO
 
@@ -258,6 +279,7 @@ jobs:
           cmp "$GITHUB_WORKSPACE/docs/openapi.yaml" served.yaml
 
           api="$APP_URL/api/v1"
+
           token=$(printf '%s' "$password" | jq -Rs --arg id "$email" '{identifier:$id,password:.}' |
             curl -fsS --max-time 15 -H 'Content-Type: application/json' --data-binary @- "$api/auth/login" |
             jq -er '.data.token | select(type == "string" and length > 0)')
@@ -270,6 +292,7 @@ jobs:
 
           auth -f "$api/me" | jq -e '.success and .data.role == "ceo"'
           auth -f -X POST "$api/auth/logout" | jq -e '.success == true'
+
           test "$(auth -o /dev/null -w '%{http_code}' "$api/me")" = 401
 
   # The security matrix runs before expensive tests and cross-builds.
@@ -281,13 +304,14 @@ jobs:
       fail-fast: false
       matrix:
         scanner: [trivy, govulncheck, gosec, gitleaks, actionlint]
+
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
         with:
           persist-credentials: false
           fetch-depth: ${{ matrix.scanner == 'gitleaks' && '0' || '1' }}
 
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
@@ -298,6 +322,7 @@ jobs:
           SCANNER: ${{ matrix.scanner }}
         run: |
           set -euo pipefail
+
           export GOBIN="$RUNNER_TEMP/scanners"
           mkdir -p "$GOBIN"
 
@@ -306,16 +331,22 @@ jobs:
               # Trivy 0.77.0. Scan the source manifest with fs and each
               # compiled executable with rootfs. Never mount the Docker socket.
               image="aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+
               scan="$RUNNER_TEMP/followup-scan"
               cache="$RUNNER_TEMP/trivy-cache"
+
               mkdir -p "$scan/module" "$scan/bin" "$cache"
 
               cp go.mod go.sum "$scan/module/"
+
               go build -mod=readonly -trimpath -o "$scan/bin/followapi" ./cmd/server
               go build -mod=readonly -trimpath -o "$scan/bin/followapi-cli" ./cmd/cli
 
               scan_target() {
-                local mode="$1" target="$2" label="$3" expected="$4"
+                local mode="$1"
+                local target="$2"
+                local label="$3"
+                local expected="$4"
                 local result="$RUNNER_TEMP/trivy-$label.json"
 
                 echo "Scanning $label using trivy $mode"
@@ -324,8 +355,7 @@ jobs:
                   "$mode" --cache-dir /cache --scanners vuln --list-all-pkgs \
                   --format json --no-progress --timeout 10m "$target" > "$result"
 
-                # Each invocation has a single target. Paths in reports can be
-                # relative, absolute or prefixed. Validate the analyzer instead.
+                # Validate that Trivy successfully inventoried the target.
                 if ! jq -e --arg expected "$expected" '
                   any(.Results[]?; .Type == $expected and (.Packages | length) > 0)
                 ' "$result" >/dev/null; then
@@ -340,10 +370,12 @@ jobs:
               scan_target rootfs /scan/bin/followapi-cli cli gobinary
 
               report="$RUNNER_TEMP/trivy-combined.json"
+
               jq -s '[.[].Results[]? | .Target as $target | .Vulnerabilities[]? |
                 {target: $target, severity: (.Severity // "UNKNOWN"), id: .VulnerabilityID,
                  package: .PkgName, version: .InstalledVersion, fix: .FixedVersion}]' \
-                "$RUNNER_TEMP/trivy-module.json" "$RUNNER_TEMP/trivy-server.json" \
+                "$RUNNER_TEMP/trivy-module.json" \
+                "$RUNNER_TEMP/trivy-server.json" \
                 "$RUNNER_TEMP/trivy-cli.json" > "$report"
 
               jq -r '.[] | [.target, .severity, .id, .package, .version, .fix] | @tsv' "$report"
@@ -372,9 +404,16 @@ jobs:
               "$GOBIN/govulncheck" -test ./... || status=$?
 
               case "$status" in
-                0) echo "No reachable Go vulnerabilities reported." ;;
-                3) echo "::warning::Reachable Go advisories found. Review the traces above. Trivy enforces CRITICAL severity." ;;
-                *) echo "::error::govulncheck failed to run (exit $status)"; exit "$status" ;;
+                0)
+                  echo "No reachable Go vulnerabilities reported."
+                  ;;
+                3)
+                  echo "::warning::Reachable Go advisories found. Review the traces above. Trivy enforces CRITICAL severity."
+                  ;;
+                *)
+                  echo "::error::govulncheck failed to run (exit $status)"
+                  exit "$status"
+                  ;;
               esac
               ;;
 
@@ -384,6 +423,7 @@ jobs:
 
               # Gosec assigns LOW, MEDIUM or HIGH. Confidence is a different field.
               report="$RUNNER_TEMP/gosec.json"
+
               "$GOBIN/gosec" -no-fail -fmt=json -out="$report" ./...
 
               jq -e '(.Stats.files > 0) and ((.GolangErrors // {}) | length == 0)
@@ -411,11 +451,13 @@ jobs:
 
             gitleaks)
               go install github.com/zricethezav/gitleaks/v8@v8.24.3
+
               "$GOBIN/gitleaks" git --redact=100 --exit-code=1 --log-opts="--all HEAD" .
               ;;
 
             actionlint)
               go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.9
+
               "$GOBIN/actionlint" -color
               ;;
 
@@ -430,6 +472,7 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+
     steps:
       - name: Require every job and matrix to succeed
         env:
