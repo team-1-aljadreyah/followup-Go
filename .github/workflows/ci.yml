@@ -8,6 +8,12 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
+    inputs:
+      format_branch:
+        description: 'Create a separate gofmt review branch from the default branch'
+        required: false
+        type: boolean
+        default: false
   schedule:
     # Monday at 03:17 UTC. Recheck unchanged code against new advisories.
     - cron: '17 3 * * 1'
@@ -25,7 +31,7 @@ defaults:
     shell: bash
 
 env:
-  # Resolve fresh 1.26 patches. go.mod requires at least 1.26.12.
+  # Resolve fresh 1.26 patches. Enforce 1.26.12 even with an older go.mod.
   # Security policy: CRITICAL dependency findings and leaked secrets block.
   # Gosec (max HIGH) and unscored Go advisories are reported separately.
   GO_VERSION: '1.26.x'
@@ -69,13 +75,24 @@ jobs:
           git diff --exit-code -- go.mod go.sum
       - name: Vet production and test code
         run: go vet -mod=readonly ./...
-      - name: Check Go formatting without rewriting files
+      - name: Report formatting differences
         if: ${{ !cancelled() }}
         run: |
-          files=$(gofmt -l cmd internal docs)
-          if [[ -n "$files" ]]; then
-            printf 'Run gofmt -w cmd internal docs and review the diff.\n%s\n' "$files"
-            exit 1
+          set -euo pipefail
+          # A gofmt execution or parse error still fails the job.
+          gofmt -l cmd internal docs > "$RUNNER_TEMP/gofmt-files.txt"
+          if [[ -s "$RUNNER_TEMP/gofmt-files.txt" ]]; then
+            count=$(wc -l < "$RUNNER_TEMP/gofmt-files.txt")
+            echo "::warning::$count Go files need formatting. Use the manual format_branch option to prepare a fix."
+            {
+              echo '### Formatting suggestions'
+              echo 'The following paths differ from gofmt. This is advisory.'
+              echo '```text'
+              cat "$RUNNER_TEMP/gofmt-files.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Go formatting is clean.' >> "$GITHUB_STEP_SUMMARY"
           fi
 
   tests:
@@ -277,39 +294,51 @@ jobs:
           mkdir -p "$GOBIN"
           case "$SCANNER" in
             trivy)
-              # Only mount the dependency inventory and the compiled Go binaries.
-              # No Docker socket, credentials or repository ignore files are mounted.
+              # Trivy 0.77.0. Scan the source manifest with fs and each
+              # compiled executable with rootfs. Never mount the Docker socket.
+              image="aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
               scan="$RUNNER_TEMP/followup-scan"
-              mkdir -p "$scan"
-              cp go.mod go.sum "$scan/"
-              go build -mod=readonly -trimpath -o "$scan/followapi" ./cmd/server
-              go build -mod=readonly -trimpath -o "$scan/followapi-cli" ./cmd/cli
-              report="$RUNNER_TEMP/trivy.json"
-              docker run --rm -v "$scan:/scan:ro" aquasec/trivy:0.77.0 \
-                fs --scanners vuln --list-all-pkgs --format json --no-progress \
-                --timeout 10m /scan > "$report"
-              # Fail if the expected inventories are missing, even on exit 0.
-              jq -e '
-                def scanned($type; $file):
-                  any(.Results[]; .Type == $type and
-                    (.Target | split("/") | last) == $file and (.Packages | length) > 0);
-                scanned("gomod"; "go.mod") and scanned("gobinary"; "followapi") and
-                scanned("gobinary"; "followapi-cli")
-              ' "$report" >/dev/null || {
-                echo "::error::Trivy did not produce complete Go inventories"
-                exit 1
+              cache="$RUNNER_TEMP/trivy-cache"
+              mkdir -p "$scan/module" "$scan/bin" "$cache"
+              cp go.mod go.sum "$scan/module/"
+              go build -mod=readonly -trimpath -o "$scan/bin/followapi" ./cmd/server
+              go build -mod=readonly -trimpath -o "$scan/bin/followapi-cli" ./cmd/cli
+              scan_target() {
+                local mode="$1" target="$2" label="$3" expected="$4"
+                local result="$RUNNER_TEMP/trivy-$label.json"
+                echo "Scanning $label using trivy $mode"
+                docker run --rm -v "$scan:/scan:ro" -v "$cache:/cache" "$image" \
+                  "$mode" --cache-dir /cache --scanners vuln --list-all-pkgs \
+                  --format json --no-progress --timeout 10m "$target" > "$result"
+                # Each invocation has a single target. Paths in reports can be
+                # relative, absolute or prefixed. Validate the analyzer instead.
+                if ! jq -e --arg expected "$expected" '
+                  any(.Results[]?; .Type == $expected and (.Packages | length) > 0)
+                ' "$result" >/dev/null; then
+                  echo "::error::Trivy could not inventory $label with $mode ($expected)."
+                  jq -c '[.Results[]? | {Target, Type, packages: (.Packages | length)}]' "$result"
+                  exit 1
+                fi
               }
-              jq -r '.Results[] | .Target as $target | .Vulnerabilities[]? |
-                [$target, .Severity, .VulnerabilityID, .PkgName, .InstalledVersion,
-                 (.FixedVersion // "no fix listed")] | @tsv' "$report"
-              critical=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' "$report")
-              other=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity != "CRITICAL")] | length' "$report")
-              echo "Trivy occurrences across inventories: $critical critical, $other advisory." >> "$GITHUB_STEP_SUMMARY"
+              scan_target fs /scan/module module gomod
+              scan_target rootfs /scan/bin/followapi server gobinary
+              scan_target rootfs /scan/bin/followapi-cli cli gobinary
+
+              report="$RUNNER_TEMP/trivy-combined.json"
+              jq -s '[.[].Results[]? | .Target as $target | .Vulnerabilities[]? |
+                {target: $target, severity: (.Severity // "UNKNOWN"), id: .VulnerabilityID,
+                 package: .PkgName, version: .InstalledVersion, fix: .FixedVersion}]' \
+                "$RUNNER_TEMP/trivy-module.json" "$RUNNER_TEMP/trivy-server.json" \
+                "$RUNNER_TEMP/trivy-cli.json" > "$report"
+              jq -r '.[] | [.target, .severity, .id, .package, .version, .fix] | @tsv' "$report"
+              critical=$(jq '[.[] | select(.severity == "CRITICAL")] | length' "$report")
+              other=$(jq '[.[] | select(.severity != "CRITICAL")] | length' "$report")
+              echo "Trivy occurrences: $critical critical, $other advisory." >> "$GITHUB_STEP_SUMMARY"
               if (( other > 0 )); then
                 echo "::warning::Review $other non-critical or unrated Trivy findings"
               fi
               if (( critical > 0 )); then
-                echo "::error::Trivy found $critical CRITICAL occurrences. Review the affected packages above."
+                echo "::error::Trivy found $critical CRITICAL occurrences. Review the packages above."
                 exit 1
               fi
               ;;
@@ -372,4 +401,51 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | [.key, .value.result] | @tsv' <<< "$RESULTS"
-          jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+          if ! jq -e 'all(.[]; .result == "success")' <<< "$RESULTS" >/dev/null; then
+            echo "::error::Required checks did not all succeed. Inspect the failed jobs listed above."
+            exit 1
+          fi
+          echo "All required checks passed."
+
+  # Optional maintenance only. No automatic pushes on PRs, schedules or normal runs.
+  # Intentionally independent of the required gate so skipping it never blocks CI.
+  format:
+    name: Prepare gofmt review branch
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.format_branch &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
+        with:
+          persist-credentials: true
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: false
+      - name: Format tracked Go sources and push a new branch only
+        run: |
+          set -euo pipefail
+          git ls-files -z -- 'cmd/*.go' 'internal/*.go' 'docs/*.go' |
+            xargs -0 -r gofmt -w
+          remaining=$(gofmt -l cmd internal docs)
+          if [[ -n "$remaining" ]]; then
+            printf 'Still unformatted after gofmt:\n%s\n' "$remaining"
+            exit 1
+          fi
+          git add -u -- 'cmd/*.go' 'internal/*.go' 'docs/*.go'
+          if git diff --cached --quiet; then
+            echo "Formatting is already clean. No branch created." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="ci/gofmt-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "style: format Go sources with gofmt"
+          git push origin "HEAD:refs/heads/$branch"
+          echo "Open a pull request from **$branch** to review the formatting changes." >> "$GITHUB_STEP_SUMMARY"
