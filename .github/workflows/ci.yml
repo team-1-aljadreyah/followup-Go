@@ -1,29 +1,292 @@
-name: Go CI
+name: FollowUP CI and security
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
-    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+  schedule:
+    # Monday at 03:17 UTC. Recheck unchanged code against new advisories.
+    - cron: '17 3 * * 1'
+
+# Never run untrusted PR code with write access or production credentials.
+permissions:
+  contents: read
+
+concurrency:
+  group: followup-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Use patched releases of the Go minor version declared in go.mod.
+  GO_VERSION: '1.26.x'
+  CGO_ENABLED: '0'
+  GOWORK: 'off'
+  APP_ENV: testing
+  APP_DEBUG: 'false'
+  ENABLE_DAILY_SCHEDULER: 'false'
 
 jobs:
-  test-and-build:
-    name: Vet, Test & Build (CGO_ENABLED=0)
-    runs-on: ubuntu-latest
+  quality:
+    name: Formatting, module integrity and vet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
         with:
-          go-version-file: go.mod
-      - name: Vet
-        run: CGO_ENABLED=0 go vet ./...
-      - name: Test
-        run: CGO_ENABLED=0 go test -v ./...
-      - name: Build Linux amd64 binaries
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+      - name: Check Go version and dependencies
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/followapi-linux-amd64 ./cmd/server
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/followapi-cli-linux-amd64 ./cmd/cli
-      - name: Build Windows amd64 binaries
+          go version
+          minor=$(awk '$1 == "go" {print $2}' go.mod | cut -d. -f1,2)
+          test "$minor.x" = "$GO_VERSION" || {
+            echo "::error::Align GO_VERSION in ci.yml with go.mod"
+            exit 1
+          }
+          go mod download
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+      - name: Vet production and test code
+        run: go vet -mod=readonly ./...
+      - name: Check Go formatting without rewriting files
+        if: ${{ !cancelled() }}
         run: |
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/followapi.exe ./cmd/server
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/followapi-cli.exe ./cmd/cli
+          files=$(gofmt -l cmd internal docs)
+          if [[ -n "$files" ]]; then
+            printf 'Run gofmt -w cmd internal docs and review the diff.\n%s\n' "$files"
+            exit 1
+          fi
+
+  tests:
+    name: SQLite tests and coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+      - name: Run all tests including HTTP, WebSocket and Web Push
+        run: |
+          go test -mod=readonly -count=1 -timeout=12m -covermode=atomic \
+            -coverpkg=./internal/... -coverprofile="$RUNNER_TEMP/coverage.out" ./...
+          go tool cover -func="$RUNNER_TEMP/coverage.out" > "$RUNNER_TEMP/coverage.txt"
+          echo '### Internal package coverage' >> "$GITHUB_STEP_SUMMARY"
+          tail -n 1 "$RUNNER_TEMP/coverage.txt" >> "$GITHUB_STEP_SUMMARY"
+
+  race:
+    name: Go race detector
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    # The race detector on Linux requires cgo. Release builds remain pure Go.
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+      - run: go test -mod=readonly -race -count=1 -timeout=20m ./...
+
+  build:
+    name: Build ${{ matrix.os }} / ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+          - os: linux
+            arch: arm64
+          - os: windows
+            arch: amd64
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+      - name: Compile server and operations CLI
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          out="$RUNNER_TEMP/build"
+          mkdir -p "$out"
+          ext=$(go env GOEXE)
+          go build -mod=readonly -trimpath -o "$out/followapi$ext" ./cmd/server
+          go build -mod=readonly -trimpath -o "$out/followapi-cli$ext" ./cmd/cli
+          for binary in "$out"/*; do
+            test -s "$binary"
+            file "$binary"
+            go version -m "$binary"
+            sha256sum "$binary"
+          done
+
+  mysql:
+    name: MySQL 8.4 schema and auth smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: go.sum
+      - name: Build binaries for the runner
+        run: |
+          go build -mod=readonly -o "$RUNNER_TEMP/server" ./cmd/server
+          go build -mod=readonly -o "$RUNNER_TEMP/cli" ./cmd/cli
+      - name: Exercise a fresh disposable database and real HTTP server
+        env:
+          DB_CONNECTION: mysql
+          DB_DATABASE: followup_ci
+          DB_USERNAME: followup_ci
+          DB_HOST: 127.0.0.1
+          DB_PORT: '13306'
+          PORT: '18080'
+          APP_URL: http://127.0.0.1:18080
+          APP_SWAGGER_ENABLED: 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          schema="$GITHUB_WORKSPACE/docs/schema.sql"
+          cd "$RUNNER_TEMP"
+          export STORAGE_ROOT="$RUNNER_TEMP/storage"
+          APP_KEY=$(openssl rand -hex 32)
+          DB_PASSWORD=$(openssl rand -hex 24)
+          password=$(openssl rand -hex 20)
+          export APP_KEY DB_PASSWORD
+          echo "::add-mask::$APP_KEY"
+          echo "::add-mask::$DB_PASSWORD"
+          echo "::add-mask::$password"
+          export MYSQL_DATABASE="$DB_DATABASE" MYSQL_USER="$DB_USERNAME" MYSQL_PASSWORD="$DB_PASSWORD"
+          export MYSQL_ROOT_PASSWORD
+          MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$MYSQL_ROOT_PASSWORD"
+          container=$(docker run -d --rm -p "127.0.0.1:$DB_PORT:3306" \
+            -e MYSQL_DATABASE -e MYSQL_USER -e MYSQL_PASSWORD -e MYSQL_ROOT_PASSWORD mysql:8.4)
+          cleanup() {
+            if [[ -n "${pid:-}" ]]; then
+              kill -TERM "$pid" 2>/dev/null || true
+              wait "$pid" || true
+            fi
+            docker rm -f "$container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          # The dump contains DROP TABLE. Only import inside this job's container.
+          db() {
+            docker exec -i -e MYSQL_PWD="$DB_PASSWORD" "$container" \
+              mysql --protocol=TCP -h 127.0.0.1 -u "$DB_USERNAME" "$DB_DATABASE" "$@"
+          }
+          for _ in {1..60}; do
+            if db -e 'SELECT 1' </dev/null >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          db -e 'SELECT VERSION()'
+          db < "$schema"
+          email=ci-ceo@example.invalid
+          printf '%s\n%s\n' "$password" "$password" | ./cli create-ceo \
+            --email="$email" --name="CI Executive" --name-en="CI Executive" --title=CEO
+          # deployment-check requires the flag. Do not run a scheduler in the server.
+          ENABLE_DAILY_SCHEDULER=true ./cli deployment-check
+          ./server &
+          pid=$!
+          curl -fsS --retry 15 --retry-connrefused --retry-delay 1 --max-time 5 \
+            "$APP_URL/up" | jq -e '.ok == true'
+          curl -fsS --max-time 10 "$APP_URL/docs/openapi.yaml" -o served.yaml
+          cmp "$GITHUB_WORKSPACE/docs/openapi.yaml" served.yaml
+          api="$APP_URL/api/v1"
+          token=$(printf '%s' "$password" | jq -Rs --arg id "$email" '{identifier:$id,password:.}' |
+            curl -fsS --max-time 15 -H 'Content-Type: application/json' --data-binary @- "$api/auth/login" |
+            jq -er '.data.token | select(type == "string" and length > 0)')
+          echo "::add-mask::$token"
+          auth() {
+            printf 'Authorization: Bearer %s\n' "$token" | curl --max-time 10 -sS -H @- "$@"
+          }
+          auth -f "$api/me" | jq -e '.success and .data.role == "ceo"'
+          auth -f -X POST "$api/auth/logout" | jq -e '.success == true'
+          test "$(auth -o /dev/null -w '%{http_code}' "$api/me")" = 401
+
+  security:
+    name: Security / ${{ matrix.scanner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        scanner: [govulncheck, gosec, gitleaks, actionlint]
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ matrix.scanner == 'gitleaks' && '0' || '1' }}
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Run pinned scanner
+        env:
+          SCANNER: ${{ matrix.scanner }}
+        run: |
+          set -euo pipefail
+          export GOBIN="$RUNNER_TEMP/scanners"
+          mkdir -p "$GOBIN"
+          case "$SCANNER" in
+            govulncheck)
+              go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+              go mod download
+              "$GOBIN/govulncheck" -test ./...
+              ;;
+            gosec)
+              go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+              go mod download
+              "$GOBIN/gosec" -severity medium -confidence medium ./...
+              ;;
+            gitleaks)
+              go install github.com/zricethezav/gitleaks/v8@v8.24.3
+              "$GOBIN/gitleaks" git --redact=100 --exit-code=1 --log-opts="--all HEAD" .
+              ;;
+            actionlint)
+              go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.9
+              "$GOBIN/actionlint" -color
+              ;;
+            *) exit 1 ;;
+          esac
+
+  gate:
+    name: FollowUP CI gate
+    needs: [quality, tests, race, build, mysql, security]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job and matrix to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | [.key, .value.result] | @tsv' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
