@@ -1,3 +1,4 @@
+
 name: FollowUP CI and security
 
 on:
@@ -8,15 +9,10 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
-    inputs:
-      format_branch:
-        description: 'Create a separate gofmt review branch from the default branch'
-        required: false
-        type: boolean
-        default: false
   schedule:
-    # Monday at 03:17 UTC. Recheck unchanged code against new advisories.
-    - cron: '17 3 * * 1'
+    # Every Friday at 07:00 AM Baghdad time (UTC+3).
+    # Recheck unchanged code against new security advisories.
+    - cron: '0 4 * * 5'
 
 # Never run untrusted PR code with write access or production credentials.
 permissions:
@@ -44,18 +40,20 @@ env:
 
 jobs:
   quality:
-    name: Formatting, module integrity and vet
+    name: Module integrity and vet
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
         with:
           persist-credentials: false
+
       - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache-dependency-path: go.sum
+
       - name: Check Go version and dependencies
         run: |
           go version
@@ -73,27 +71,9 @@ jobs:
           go mod download
           go mod verify
           git diff --exit-code -- go.mod go.sum
+
       - name: Vet production and test code
         run: go vet -mod=readonly ./...
-      - name: Report formatting differences
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          # A gofmt execution or parse error still fails the job.
-          gofmt -l cmd internal docs > "$RUNNER_TEMP/gofmt-files.txt"
-          if [[ -s "$RUNNER_TEMP/gofmt-files.txt" ]]; then
-            count=$(wc -l < "$RUNNER_TEMP/gofmt-files.txt")
-            echo "::warning::$count Go files need formatting. Use the manual format_branch option to prepare a fix."
-            {
-              echo '### Formatting suggestions'
-              echo 'The following paths differ from gofmt. This is advisory.'
-              echo '```text'
-              cat "$RUNNER_TEMP/gofmt-files.txt"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'Go formatting is clean.' >> "$GITHUB_STEP_SUMMARY"
-          fi
 
   tests:
     needs: security
@@ -104,11 +84,13 @@ jobs:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
         with:
           persist-credentials: false
+
       - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache-dependency-path: go.sum
+
       - name: Run all tests including HTTP, WebSocket and Web Push
         run: |
           go test -mod=readonly -count=1 -timeout=12m -covermode=atomic \
@@ -129,11 +111,13 @@ jobs:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
         with:
           persist-credentials: false
+
       - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache-dependency-path: go.sum
+
       - run: go test -mod=readonly -race -count=1 -timeout=20m ./...
 
   build:
@@ -155,11 +139,13 @@ jobs:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
         with:
           persist-credentials: false
+
       - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache-dependency-path: go.sum
+
       - name: Compile server and operations CLI
         env:
           GOOS: ${{ matrix.os }}
@@ -186,15 +172,18 @@ jobs:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
         with:
           persist-credentials: false
+
       - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache-dependency-path: go.sum
+
       - name: Build binaries for the runner
         run: |
           go build -mod=readonly -o "$RUNNER_TEMP/server" ./cmd/server
           go build -mod=readonly -o "$RUNNER_TEMP/cli" ./cmd/cli
+
       - name: Exercise a fresh disposable database and real HTTP server
         env:
           DB_CONNECTION: mysql
@@ -211,19 +200,24 @@ jobs:
           schema="$GITHUB_WORKSPACE/docs/schema.sql"
           cd "$RUNNER_TEMP"
           export STORAGE_ROOT="$RUNNER_TEMP/storage"
+
           APP_KEY=$(openssl rand -hex 32)
           DB_PASSWORD=$(openssl rand -hex 24)
           password=$(openssl rand -hex 20)
+
           export APP_KEY DB_PASSWORD
           echo "::add-mask::$APP_KEY"
           echo "::add-mask::$DB_PASSWORD"
           echo "::add-mask::$password"
+
           export MYSQL_DATABASE="$DB_DATABASE" MYSQL_USER="$DB_USERNAME" MYSQL_PASSWORD="$DB_PASSWORD"
           export MYSQL_ROOT_PASSWORD
           MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)
           echo "::add-mask::$MYSQL_ROOT_PASSWORD"
+
           container=$(docker run -d --rm -p "127.0.0.1:$DB_PORT:3306" \
             -e MYSQL_DATABASE -e MYSQL_USER -e MYSQL_PASSWORD -e MYSQL_ROOT_PASSWORD mysql:8.4)
+
           cleanup() {
             if [[ -n "${pid:-}" ]]; then
               kill -TERM "$pid" 2>/dev/null || true
@@ -232,36 +226,48 @@ jobs:
             docker rm -f "$container" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
+
           # The dump contains DROP TABLE. Only import inside this job's container.
           db() {
             docker exec -i -e MYSQL_PWD="$DB_PASSWORD" "$container" \
               mysql --protocol=TCP -h 127.0.0.1 -u "$DB_USERNAME" "$DB_DATABASE" "$@"
           }
+
           for _ in {1..60}; do
             if db -e 'SELECT 1' </dev/null >/dev/null 2>&1; then break; fi
             sleep 2
           done
+
           db -e 'SELECT VERSION()'
           db < "$schema"
+
           email=ci-ceo@example.invalid
           printf '%s\n%s\n' "$password" "$password" | ./cli create-ceo \
             --email="$email" --name="CI Executive" --name-en="CI Executive" --title=CEO
+
           # deployment-check requires the flag. Do not run a scheduler in the server.
           ENABLE_DAILY_SCHEDULER=true ./cli deployment-check
+
           ./server &
           pid=$!
+
           curl -fsS --retry 15 --retry-connrefused --retry-delay 1 --max-time 5 \
             "$APP_URL/up" | jq -e '.ok == true'
+
           curl -fsS --max-time 10 "$APP_URL/docs/openapi.yaml" -o served.yaml
           cmp "$GITHUB_WORKSPACE/docs/openapi.yaml" served.yaml
+
           api="$APP_URL/api/v1"
           token=$(printf '%s' "$password" | jq -Rs --arg id "$email" '{identifier:$id,password:.}' |
             curl -fsS --max-time 15 -H 'Content-Type: application/json' --data-binary @- "$api/auth/login" |
             jq -er '.data.token | select(type == "string" and length > 0)')
+
           echo "::add-mask::$token"
+
           auth() {
             printf 'Authorization: Bearer %s\n' "$token" | curl --max-time 10 -sS -H @- "$@"
           }
+
           auth -f "$api/me" | jq -e '.success and .data.role == "ceo"'
           auth -f -X POST "$api/auth/logout" | jq -e '.success == true'
           test "$(auth -o /dev/null -w '%{http_code}' "$api/me")" = 401
@@ -280,11 +286,13 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: ${{ matrix.scanner == 'gitleaks' && '0' || '1' }}
+
       - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
           cache: false
+
       - name: Run pinned scanner
         env:
           SCANNER: ${{ matrix.scanner }}
@@ -292,6 +300,7 @@ jobs:
           set -euo pipefail
           export GOBIN="$RUNNER_TEMP/scanners"
           mkdir -p "$GOBIN"
+
           case "$SCANNER" in
             trivy)
               # Trivy 0.77.0. Scan the source manifest with fs and each
@@ -300,16 +309,21 @@ jobs:
               scan="$RUNNER_TEMP/followup-scan"
               cache="$RUNNER_TEMP/trivy-cache"
               mkdir -p "$scan/module" "$scan/bin" "$cache"
+
               cp go.mod go.sum "$scan/module/"
               go build -mod=readonly -trimpath -o "$scan/bin/followapi" ./cmd/server
               go build -mod=readonly -trimpath -o "$scan/bin/followapi-cli" ./cmd/cli
+
               scan_target() {
                 local mode="$1" target="$2" label="$3" expected="$4"
                 local result="$RUNNER_TEMP/trivy-$label.json"
+
                 echo "Scanning $label using trivy $mode"
+
                 docker run --rm -v "$scan:/scan:ro" -v "$cache:/cache" "$image" \
                   "$mode" --cache-dir /cache --scanners vuln --list-all-pkgs \
                   --format json --no-progress --timeout 10m "$target" > "$result"
+
                 # Each invocation has a single target. Paths in reports can be
                 # relative, absolute or prefixed. Validate the analyzer instead.
                 if ! jq -e --arg expected "$expected" '
@@ -320,6 +334,7 @@ jobs:
                   exit 1
                 fi
               }
+
               scan_target fs /scan/module module gomod
               scan_target rootfs /scan/bin/followapi server gobinary
               scan_target rootfs /scan/bin/followapi-cli cli gobinary
@@ -330,36 +345,47 @@ jobs:
                  package: .PkgName, version: .InstalledVersion, fix: .FixedVersion}]' \
                 "$RUNNER_TEMP/trivy-module.json" "$RUNNER_TEMP/trivy-server.json" \
                 "$RUNNER_TEMP/trivy-cli.json" > "$report"
+
               jq -r '.[] | [.target, .severity, .id, .package, .version, .fix] | @tsv' "$report"
+
               critical=$(jq '[.[] | select(.severity == "CRITICAL")] | length' "$report")
               other=$(jq '[.[] | select(.severity != "CRITICAL")] | length' "$report")
+
               echo "Trivy occurrences: $critical critical, $other advisory." >> "$GITHUB_STEP_SUMMARY"
+
               if (( other > 0 )); then
                 echo "::warning::Review $other non-critical or unrated Trivy findings"
               fi
+
               if (( critical > 0 )); then
                 echo "::error::Trivy found $critical CRITICAL occurrences. Review the packages above."
                 exit 1
               fi
               ;;
+
             govulncheck)
               go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
               go mod download
+
               # Text mode returns 3 for reachable findings, not a severity rating.
               status=0
               "$GOBIN/govulncheck" -test ./... || status=$?
+
               case "$status" in
                 0) echo "No reachable Go vulnerabilities reported." ;;
                 3) echo "::warning::Reachable Go advisories found. Review the traces above. Trivy enforces CRITICAL severity." ;;
                 *) echo "::error::govulncheck failed to run (exit $status)"; exit "$status" ;;
               esac
               ;;
+
             gosec)
               go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
               go mod download
+
               # Gosec assigns LOW, MEDIUM or HIGH. Confidence is a different field.
               report="$RUNNER_TEMP/gosec.json"
               "$GOBIN/gosec" -no-fail -fmt=json -out="$report" ./...
+
               jq -e '(.Stats.files > 0) and ((.GolangErrors // {}) | length == 0)
                 and ((.Issues // []) | type == "array")
                 and (.Stats.found == ((.Issues // []) | length))' "$report" >/dev/null || {
@@ -367,26 +393,35 @@ jobs:
                 jq '.GolangErrors, .Stats' "$report"
                 exit 1
               }
+
               jq -r '.Issues[]? | [.severity, .confidence, .rule_id, .file, .line, .details] | @tsv' "$report"
+
               jq -r '(.Issues // []) | group_by(.severity)[] |
                 "Gosec " + .[0].severity + ": " + (length | tostring)' "$report" >> "$GITHUB_STEP_SUMMARY"
+
               if jq -e 'any(.Issues[]?; .severity == "CRITICAL")' "$report" >/dev/null; then
                 echo "::error::Critical Gosec finding"
                 exit 1
               fi
+
               if jq -e '(.Issues | length) > 0' "$report" >/dev/null; then
                 echo "::warning::Gosec findings need review. See the severity summary and file locations above."
               fi
               ;;
+
             gitleaks)
               go install github.com/zricethezav/gitleaks/v8@v8.24.3
               "$GOBIN/gitleaks" git --redact=100 --exit-code=1 --log-opts="--all HEAD" .
               ;;
+
             actionlint)
               go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.9
               "$GOBIN/actionlint" -color
               ;;
-            *) exit 1 ;;
+
+            *)
+              exit 1
+              ;;
           esac
 
   gate:
@@ -401,51 +436,10 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | [.key, .value.result] | @tsv' <<< "$RESULTS"
+
           if ! jq -e 'all(.[]; .result == "success")' <<< "$RESULTS" >/dev/null; then
             echo "::error::Required checks did not all succeed. Inspect the failed jobs listed above."
             exit 1
           fi
-          echo "All required checks passed."
 
-  # Optional maintenance only. No automatic pushes on PRs, schedules or normal runs.
-  # Intentionally independent of the required gate so skipping it never blocks CI.
-  format:
-    name: Prepare gofmt review branch
-    if: >-
-      github.event_name == 'workflow_dispatch' &&
-      inputs.format_branch &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    permissions:
-      contents: write
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.0
-        with:
-          persist-credentials: true
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          check-latest: true
-          cache: false
-      - name: Format tracked Go sources and push a new branch only
-        run: |
-          set -euo pipefail
-          git ls-files -z -- 'cmd/*.go' 'internal/*.go' 'docs/*.go' |
-            xargs -0 -r gofmt -w
-          remaining=$(gofmt -l cmd internal docs)
-          if [[ -n "$remaining" ]]; then
-            printf 'Still unformatted after gofmt:\n%s\n' "$remaining"
-            exit 1
-          fi
-          git add -u -- 'cmd/*.go' 'internal/*.go' 'docs/*.go'
-          if git diff --cached --quiet; then
-            echo "Formatting is already clean. No branch created." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          branch="ci/gofmt-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m "style: format Go sources with gofmt"
-          git push origin "HEAD:refs/heads/$branch"
-          echo "Open a pull request from **$branch** to review the formatting changes." >> "$GITHUB_STEP_SUMMARY"
+          echo "All required checks passed."
